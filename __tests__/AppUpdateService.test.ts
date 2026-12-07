@@ -66,6 +66,7 @@ import AppUpdateService from "../services/AppUpdateService";
 const mockNetInfoFetch = jest.requireMock("@react-native-community/netinfo").fetch as jest.Mock;
 const mockFetchWithTimeout = jest.requireMock("../services/fetchWithTimeout").fetchWithTimeout as jest.Mock;
 const mockDownloadFile = jest.requireMock("react-native-fs").downloadFile as jest.Mock;
+const mockDisplayNotification = jest.requireMock("@notifee/react-native").default.displayNotification as jest.Mock;
 
 const createResponse = (body: unknown, status = 200) => ({
   ok: status >= 200 && status < 300,
@@ -73,12 +74,14 @@ const createResponse = (body: unknown, status = 200) => ({
   json: jest.fn(() => Promise.resolve(body)),
 });
 
-const updatePayload = {
-  id: 10,
+const MANIFEST_URL = "https://github.com/LuisSG9915/XALLAPAN_ANDROID/releases/latest/download/update.json";
+const EVENTS_URL = "https://api.cbinformatica.net:9031/api/AppUpdates/events";
+
+// update.json tal como lo publica release-apk.ps1
+const manifest = {
   plataforma: "android",
   versionCode: 4,
   versionApp: "1.4.0",
-  downloadUrl: "https://api.example.com/api/AppUpdates/10/download",
   sha256: "abc123",
   tamanoBytes: 100,
   obligatoria: true,
@@ -87,12 +90,23 @@ const updatePayload = {
   notas: "Correcciones",
 };
 
+const respondWith = (body: unknown, status = 200) => {
+  mockFetchWithTimeout.mockImplementation((url: string) =>
+    Promise.resolve(url === MANIFEST_URL ? createResponse(body, status) : createResponse({}, 200)),
+  );
+};
+
+const manifestCalls = () => mockFetchWithTimeout.mock.calls.filter(([url]) => url === MANIFEST_URL);
+const eventBodies = () => mockFetchWithTimeout.mock.calls
+  .filter(([url]) => url === EVENTS_URL)
+  .map(([, init]) => JSON.parse(init.body));
+
 const flushPromises = async (): Promise<void> => {
   for (let index = 0; index < 100; index += 1) await Promise.resolve();
 };
 
 describe("AppUpdateService", () => {
-  beforeEach(() => {
+  beforeEach(async () => {
     mockStorage.clear();
     jest.clearAllMocks();
     mockNetInfoFetch.mockResolvedValue({
@@ -100,19 +114,26 @@ describe("AppUpdateService", () => {
       isConnected: true,
       isInternetReachable: true,
     });
-    mockFetchWithTimeout.mockResolvedValue(createResponse(updatePayload));
     mockDownloadFile.mockReturnValue({
       promise: Promise.resolve({ statusCode: 200 }),
     });
+    // Reinicia el estado del singleton entre pruebas.
+    respondWith({}, 404);
+    await AppUpdateService.verificarActualizacion(true, "startup");
+    jest.clearAllMocks();
+    mockStorage.clear();
+    respondWith(manifest);
   });
 
-  it("detecta una versión nueva y la descarga automáticamente por Wi-Fi", async () => {
+  it("lee update.json por descarga directa (no por la API de GitHub) y descarga el APK de ese release", async () => {
     const result = await AppUpdateService.verificarActualizacion(true, "login");
     await flushPromises();
 
-    expect(result).toMatchObject({ versionCode: 4, versionApp: "1.4.0" });
+    expect(manifestCalls()).toHaveLength(1);
+    expect(mockFetchWithTimeout.mock.calls.some(([url]) => String(url).includes("api.github.com"))).toBe(false);
+    expect(result).toMatchObject({ versionCode: 4, versionApp: "1.4.0", notas: "Correcciones" });
     expect(mockDownloadFile).toHaveBeenCalledWith(expect.objectContaining({
-      fromUrl: updatePayload.downloadUrl,
+      fromUrl: "https://github.com/LuisSG9915/XALLAPAN_ANDROID/releases/download/v1.4.0%2B4/app-release.apk",
       toFile: expect.stringContaining("xallapan-4.apk"),
       background: true,
     }));
@@ -121,6 +142,76 @@ describe("AppUpdateService", () => {
       blocking: true,
       progress: 1,
     });
+  });
+
+  it("usa el downloadUrl del manifiesto cuando viene informado", async () => {
+    respondWith({ ...manifest, downloadUrl: "https://example.com/xallapan.apk" });
+
+    await AppUpdateService.verificarActualizacion(true, "login");
+    await flushPromises();
+
+    expect(mockDownloadFile).toHaveBeenCalledWith(expect.objectContaining({
+      fromUrl: "https://example.com/xallapan.apk",
+    }));
+  });
+
+  it("no hace nada cuando todavía no hay releases publicados", async () => {
+    respondWith({}, 404);
+
+    const result = await AppUpdateService.verificarActualizacion(true, "login");
+
+    expect(result).toBeNull();
+    expect(AppUpdateService.getState()).toMatchObject({ phase: "idle", update: null });
+  });
+
+  it("la revisión periódica también notifica la versión nueva, una sola vez", async () => {
+    await AppUpdateService.verificarActualizacion(true, "poll");
+    await flushPromises();
+    await AppUpdateService.verificarActualizacion(true, "poll");
+    await flushPromises();
+
+    const avisos = mockDisplayNotification.mock.calls.filter(([n]) => n.id === "actualizacion-4");
+    expect(avisos).toHaveLength(1);
+  });
+
+  it("si la descarga falla con la ventana abierta, muestra el error en lugar de ocultarla", async () => {
+    mockDownloadFile.mockReturnValue({ promise: Promise.resolve({ statusCode: 500 }) });
+
+    await AppUpdateService.verificarActualizacion(true, "login");
+    await flushPromises();
+
+    expect(AppUpdateService.getState()).toMatchObject({ phase: "error", blocking: true });
+  });
+
+  it("no envía el id del release de GitHub como idActualizacion de la bitácora", async () => {
+    await AppUpdateService.verificarActualizacion(true, "login");
+    await flushPromises();
+
+    const bodies = eventBodies();
+    expect(bodies.length).toBeGreaterThan(0);
+    bodies.forEach((body) => expect(body.idActualizacion).toBeNull());
+    expect(bodies[0]).toMatchObject({ versionCodeObjetivo: 4, tipoEvento: "detectada" });
+  });
+
+  it("abre la ventana si la revisión de sesión restaurada coincide con la de inicio", async () => {
+    const inicio = AppUpdateService.verificarActualizacion(false, "startup");
+    const restaurada = AppUpdateService.verificarActualizacion(true, "restored");
+    await Promise.all([inicio, restaurada]);
+    await flushPromises();
+
+    expect(manifestCalls()).toHaveLength(1);
+    expect(AppUpdateService.getState()).toMatchObject({ phase: "ready_to_install", blocking: true });
+  });
+
+  it("volver a la app no cierra la ventana de una actualización ya abierta", async () => {
+    await AppUpdateService.verificarActualizacion(true, "restored");
+    await flushPromises();
+    expect(AppUpdateService.getState().blocking).toBe(true);
+
+    await AppUpdateService.verificarActualizacion(true, "foreground");
+    await flushPromises();
+
+    expect(AppUpdateService.getState()).toMatchObject({ phase: "ready_to_install", blocking: true });
   });
 
   it("solicita autorización en datos y permite posponer temporalmente", async () => {
@@ -145,6 +236,40 @@ describe("AppUpdateService", () => {
       phase: "deferred",
       blocking: false,
     });
+  });
+
+  it("la X cierra la ventana sin perder la actualización lista para instalar", async () => {
+    await AppUpdateService.verificarActualizacion(true, "login");
+    await flushPromises();
+    expect(AppUpdateService.getState()).toMatchObject({ phase: "ready_to_install", blocking: true });
+
+    AppUpdateService.cerrarVentana();
+
+    expect(AppUpdateService.getState()).toMatchObject({
+      phase: "ready_to_install",
+      blocking: false,
+      localPath: expect.stringContaining("xallapan-4.apk"),
+    });
+  });
+
+  it("una actualización con forzarInmediata no se puede cerrar", async () => {
+    respondWith({ ...manifest, forzarInmediata: true });
+
+    await AppUpdateService.verificarActualizacion(true, "login");
+    await flushPromises();
+    AppUpdateService.cerrarVentana();
+
+    expect(AppUpdateService.getState().blocking).toBe(true);
+  });
+
+  it("si el manifiesto no indica obligatoria, no bloquea al iniciar sesión", async () => {
+    const { obligatoria, ...sinObligatoria } = manifest;
+    respondWith(sinObligatoria);
+
+    await AppUpdateService.verificarActualizacion(true, "login");
+    await flushPromises();
+
+    expect(AppUpdateService.getState()).toMatchObject({ phase: "ready_to_install", blocking: false });
   });
 
   it("no bloquea la aplicación cuando no hay conectividad validada", async () => {

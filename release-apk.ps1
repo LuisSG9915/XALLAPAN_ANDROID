@@ -1,6 +1,12 @@
 param(
   [string]$Notes = "",
-  [switch]$SkipBuild
+  # Archivo UTF-8 con las notas (conserva acentos y viñetas mejor que -Notes).
+  [string]$NotesFile = "",
+  [switch]$SkipBuild,
+  # Por defecto la actualización es opcional (el usuario puede cerrar la ventana con X).
+  # -Obligatoria la muestra al iniciar sesión; -ForzarInmediata no permite cerrarla.
+  [switch]$Obligatoria,
+  [switch]$ForzarInmediata
 )
 
 $ErrorActionPreference = "Stop"
@@ -14,6 +20,10 @@ $vn = [regex]::Match($gradle, 'versionName\s+"([^"]+)"').Groups[1].Value
 if (-not $vc -or -not $vn) {
   Write-Error "No se encontraron versionCode/versionName en android/app/build.gradle"
   exit 1
+}
+
+if ($NotesFile) {
+  $Notes = [IO.File]::ReadAllText((Resolve-Path $NotesFile), [Text.Encoding]::UTF8).Trim()
 }
 
 $tag = "v$vn+$vc"
@@ -37,8 +47,12 @@ if (-not (Test-Path $apk)) {
   exit 1
 }
 
-$cred = "protocol=https", "host=github.com", "" | git credential fill
-$token = ($cred | Select-String '^password=' | Select-Object -First 1).Line -replace '^password=', ''
+# GITHUB_TOKEN tiene prioridad; si no viene, se usa la credencial guardada de git.
+$token = $env:GITHUB_TOKEN
+if (-not $token) {
+  $cred = "protocol=https", "host=github.com", "" | git credential fill
+  $token = ($cred | Select-String '^password=' | Select-Object -First 1).Line -replace '^password=', ''
+}
 if (-not $token) {
   Write-Error "No hay credencial de GitHub almacenada. Ejecuta 'git fetch' una vez para guardarla."
   exit 1
@@ -57,10 +71,12 @@ $json = @{
   versionApp = $vn
   sha256 = $sha
   tamanoBytes = $size
-  obligatoria = $true
-  forzarInmediata = $false
+  obligatoria = [bool]$Obligatoria
+  forzarInmediata = [bool]$ForzarInmediata
   permitirPosponerDatos = $true
   plataforma = "android"
+  notas = $Notes
+  downloadUrl = "https://github.com/$Repo/releases/download/$([uri]::EscapeDataString($tag))/app-release.apk"
 } | ConvertTo-Json -Compress
 [IO.File]::WriteAllText($manifest, $json)
 
@@ -96,4 +112,4 @@ Upload-Asset $apk "app-release.apk" "application/vnd.android.package-archive"
 Upload-Asset $manifest "update.json" "application/json"
 
 Write-Host "[4/4] Listo: https://github.com/$Repo/releases"
-Write-Host "     La app detectara la version nueva al abrirla o en su sondeo de 15 min."
+Write-Host "     La app detectara la version nueva al abrirla, al volver a ella o en su revision de 15 min."

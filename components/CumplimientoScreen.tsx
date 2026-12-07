@@ -24,7 +24,7 @@ import LocationService, { LocationCoordinates, calcularDistancia } from "../serv
 import ReubicacionService from "../services/ReubicacionService";
 import { registrarReubicacionFallida } from "../services/ReubicacionBitacora";
 import ModalDiagnosticoGps, { DiagnosticoGpsData } from "./ModalDiagnosticoGps";
-import { integrarPedidosEnAgenda } from "./cumplimientoAgenda";
+import { descartarVisitasPedidoSinPedido, integrarPedidosEnAgenda } from "./cumplimientoAgenda";
 
 const esFechaDeHoy = (fechaEntrega?: Date | string | null): boolean => {
   if (!fechaEntrega) return false;
@@ -196,6 +196,9 @@ export default function CumplimientoScreen({ navigation }: { navigation: any }) 
   const cargarDatos = useCallback((fecha: Date, sucursal: number, showLoading = true) => {
     if (showLoading) setLoading(true);
 
+    // Folios con pedido en el movil (cualquier estatus); se llena al leer los pedidos
+    let foliosConPedido: Set<number> | null = null;
+
     const pedidosDelDiaPromise = (async (): Promise<Pedido[]> => {
       try {
         const user = await AuthService.restoreSession();
@@ -211,6 +214,7 @@ export default function CumplimientoScreen({ navigation }: { navigation: any }) 
         const pedidosService = PedidosService.getInstance();
         pedidosService.setRealm((FullSyncService as any).realm);
         const pedidosPorRuta = pedidosService.getPedidosByRuta(ruta);
+        foliosConPedido = new Set(pedidosPorRuta.map((pedido) => Number(pedido.folio)));
         const pedidosPorFolio = new Map<number, Pedido>();
 
         pedidosPorRuta.forEach((pedido) => {
@@ -256,7 +260,19 @@ export default function CumplimientoScreen({ navigation }: { navigation: any }) 
       VisitaSyncService.getInstance().getClientesVisitadosHoy(sucursal),
       pedidosDelDiaPromise,
     ])
-      .then(([visitasDelDia, stats, visitadosHoy, pedidosDelDia]) => {
+      .then(([visitasLeidas, stats, visitadosHoy, pedidosDelDia]) => {
+        // Si no se pudieron leer los pedidos (foliosConPedido = null) no se descarta nada
+        const visitasDelDia = foliosConPedido
+          ? descartarVisitasPedidoSinPedido(visitasLeidas, foliosConPedido)
+          : visitasLeidas;
+        if (visitasDelDia.length !== visitasLeidas.length) {
+          console.log(
+            "[Cumplimiento] Visitas de pedido sin pedido en el movil descartadas:",
+            visitasLeidas
+              .filter((visita: any) => !visitasDelDia.includes(visita))
+              .map((visita: any) => ({ folio: visita.idOriginal, idCliente: visita.idCliente })),
+          );
+        }
         console.log("[Cumplimiento] cargarDatos -> visitadosHoy:", Array.from(visitadosHoy), "sucursal:", sucursal, "fecha:", fecha.toISOString());
         setClientesVisitadosHoy(visitadosHoy);
 

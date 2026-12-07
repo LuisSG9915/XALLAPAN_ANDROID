@@ -1,10 +1,12 @@
 
 
 import Realm from "realm";
+import { rutaDesdeSucursalOrigen } from "../../usuarioRuta";
 import { SyncTask, SyncTaskResult } from "../SyncTask";
 import PedidoNotificacionService from "../../PedidoNotificacionService";
 import AuthService from "../../AuthService";
 import { normalizarObservaciones } from "../../pedidoObservaciones";
+import { retirarVisitasDePedidosRetirados } from "../../visitaPedidoCentral";
 
 const ESTATUS_PEDIDO_EN_ATENCION = 5;
 const ESTATUS_PEDIDO_EN_CAPTURA = 10;
@@ -56,8 +58,9 @@ export class PedidosSyncTask extends SyncTask {
       if (!ruta || ruta === 0) {
         try {
           const sessionUser = await AuthService.restoreSession();
-          if (sessionUser?.ruta) {
-            ruta = parseInt(String(sessionUser.ruta));
+          const rutaSesion = sessionUser?.ruta ?? rutaDesdeSucursalOrigen(sessionUser);
+          if (rutaSesion) {
+            ruta = parseInt(String(rutaSesion));
             console.log(`[PedidosSyncTask] Ruta obtenida de sesion: ${ruta}`);
           }
         } catch (authError) {
@@ -110,9 +113,34 @@ export class PedidosSyncTask extends SyncTask {
 
       let registrosGuardados = 0;
       let registrosActualizados = 0;
+      let registrosRetirados = 0;
       const foliosNuevos = new Set<number>();
+      const idsServidor = new Set<string>(
+        rows.map((row: any) => this.buildPedidoId(row.folio, row.idProducto))
+      );
 
       this.realm.write(() => {
+        // La full es la lista completa de la ruta: se retira lo que el servidor
+        // ya no devuelve (cambio de ruta, eliminado, fuera de la ventana),
+        // salvo lo que el vendedor tiene en atencion/captura sin enviar.
+        const sobrantes = this.realm
+          .objects("Pedido")
+          .filtered(
+            "NOT (modificadoLocal == true AND estatus IN {$0, $1})",
+            ESTATUS_PEDIDO_EN_ATENCION,
+            ESTATUS_PEDIDO_EN_CAPTURA
+          )
+          .filter((pedido: any) => !idsServidor.has(String(pedido.id)));
+        registrosRetirados = sobrantes.length;
+        if (sobrantes.length > 0) {
+          const foliosRetirados = sobrantes.map((pedido: any) => Number(pedido.folio));
+          this.realm.delete(sobrantes);
+          const visitasRetiradas = retirarVisitasDePedidosRetirados(this.realm, foliosRetirados);
+          if (visitasRetiradas > 0) {
+            console.log(`[PedidosSyncTask] ${visitasRetiradas} visitas fuera de agenda retiradas con sus pedidos`);
+          }
+        }
+
         rows.forEach((row: any) => {
           const folio = row.folio;
           const idProducto = row.idProducto;
@@ -203,7 +231,7 @@ export class PedidosSyncTask extends SyncTask {
       });
 
       console.log(
-        `[PedidosSyncTask] Pedidos: ${registrosGuardados} nuevos, ${registrosActualizados} actualizados`
+        `[PedidosSyncTask] Pedidos: ${registrosGuardados} nuevos, ${registrosActualizados} actualizados, ${registrosRetirados} retirados`
       );
 
       // Verificacion post-guardado

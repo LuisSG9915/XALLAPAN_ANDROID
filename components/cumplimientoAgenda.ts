@@ -16,7 +16,23 @@ export interface FilaAgenda {
 
 export type FilaPedidoAgenda = FilaAgenda;
 
-const esFilaReal = (fila: FilaAgenda | FilaPedidoAgenda): boolean => Number(fila.tipo) !== 99;
+/**
+ * Quita las visitas sinteticas de pedido (tipo 99, sin visitar) cuyo folio ya
+ * no tiene pedido en el movil (p. ej. el pedido se cambio a otra ruta).
+ * Las visitas reales y las tipo 99 ya visitadas se conservan.
+ */
+export function descartarVisitasPedidoSinPedido<
+  V extends { tipo?: number | string; visitado?: number; idOriginal?: number | string },
+>(visitas: V[], foliosConPedido: Set<number>): V[] {
+  return visitas.filter(
+    (visita) =>
+      Number(visita.tipo) !== 99 ||
+      Number(visita.visitado) === 1 ||
+      foliosConPedido.has(Number(visita.idOriginal)),
+  );
+}
+
+const esFilaReal =(fila: FilaAgenda | FilaPedidoAgenda): boolean => Number(fila.tipo) !== 99;
 
 export function integrarPedidosEnAgenda<A extends FilaAgenda, P extends FilaPedidoAgenda>(
   visitas: A[],

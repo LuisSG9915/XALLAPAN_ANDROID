@@ -9,6 +9,8 @@ import ReubicacionService from "./ReubicacionService";
 import AuthService from "./AuthService";
 import { fetchWithTimeout } from "./fetchWithTimeout";
 import { normalizarObservaciones } from "./pedidoObservaciones";
+import { retirarVisitasDePedidosRetirados } from "./visitaPedidoCentral";
+import { repararRutasUsuarios, rutaDesdeSucursalOrigen } from "./usuarioRuta";
 import ClienteFotosService, {
   formatClienteFotosFechaInicial,
 } from "./ClienteFotosService";
@@ -47,6 +49,135 @@ class FullSyncService {
     error?: string;
   }> | null = null;
 
+  private envioDetalleVisitas: Promise<number> | null = null;
+
+  /**
+   * Sube los DetalleVisitas pendientes (sincronizado == false). Lo usan la
+   * sincronización parcial y el cierre de venta, para que la visita no espere a
+   * la siguiente parcial. Los envíos van en cola: cada uno toma los pendientes
+   * al empezar y los marca antes de que arranque el siguiente, así un registro
+   * no se manda dos veces. Regresa cuántas visitas se enviaron.
+   */
+  enviarDetalleVisitasPendientes(idUsuario: number | string | undefined): Promise<number> {
+    const previo = this.envioDetalleVisitas ?? Promise.resolve(0);
+    const envio = previo
+      .catch(() => 0)
+      .then(() => this.enviarDetalleVisitasPendientesAhora(idUsuario));
+    this.envioDetalleVisitas = envio;
+    envio
+      .catch(() => 0)
+      .then(() => {
+        if (this.envioDetalleVisitas === envio) this.envioDetalleVisitas = null;
+      });
+    return envio;
+  }
+
+  private async enviarDetalleVisitasPendientesAhora(idUsuario: number | string | undefined): Promise<number> {
+    if (!this.realm || this.realm.isClosed) return 0;
+
+    const detallesVisitas = Array.from(
+      this.realm.objects("DetalleVisitas").filtered("sincronizado == false")
+    );
+    if (detallesVisitas.length === 0) return 0;
+
+    const isValidDate = (date: Date | null | undefined): boolean => {
+      if (!date) return false;
+      const year = date.getFullYear();
+      // Validar que la fecha esté en un rango razonable para evitar DATEDIFF overflow
+      return year >= 1900 && year <= 2100;
+    };
+
+    const formatDateForMexico = (date: Date): string => {
+      const year = date.getFullYear();
+      const month = String(date.getMonth() + 1).padStart(2, "0");
+      const day = String(date.getDate()).padStart(2, "0");
+      const hours = String(date.getHours()).padStart(2, "0");
+      const minutes = String(date.getMinutes()).padStart(2, "0");
+      const seconds = String(date.getSeconds()).padStart(2, "0");
+      return `${year}-${month}-${day} ${hours}:${minutes}:${seconds}`;
+    };
+
+    const nowStr = formatDateForMexico(this.getMexicoNow());
+    const visitasArray = detallesVisitas
+      .map((detalle: any) => ({
+        fechaInicio: isValidDate(detalle.fechaInicio)
+          ? formatDateForMexico(detalle.fechaInicio)
+          : nowStr,
+        fechaFin: isValidDate(detalle.fechaFin)
+          ? formatDateForMexico(detalle.fechaFin)
+          : nowStr,
+        idCliente: detalle.idCliente,
+        idUsuario: detalle.idUsuario,
+        idRuta: detalle.idRuta,
+        tipo: detalle.tipoVisita,
+      }))
+      .filter(
+        (visita: any) =>
+          visita.tipo !== null && visita.tipo !== undefined
+      );
+
+    if (visitasArray.length > 0) {
+      const url = `${this.apiBaseUrl}/api/MovilesVentas/sp_MovilesVisitasArrastreJSON?idUsuario=${idUsuario}`;
+      console.log(
+        `[DetalleVisitas] Enviando ${visitasArray.length} visitas al servidor (filtradas sin tipo null)`
+      );
+      console.log(
+        "[DetalleVisitas] arrastre - Payload:",
+        JSON.stringify(visitasArray)
+      );
+
+      const response = await fetchWithTimeout(url, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          accept: "application/octet-stream",
+        },
+        body: JSON.stringify(visitasArray),
+      });
+
+      if (!response.ok) {
+        const errorText = await response.text().catch(() => "");
+        throw new Error(
+          `HTTP ${response.status}: ${errorText || response.statusText}`
+        );
+      }
+    }
+
+    const nowSync = this.getMexicoNow();
+    this.realm.write(() => {
+      for (const detalle of detallesVisitas) {
+        (detalle as any).syncedAt = nowSync;
+        (detalle as any).sincronizado = true;
+      }
+    });
+
+    console.log(
+      `[DetalleVisitas] ✅ ${visitasArray.length} visitas sincronizadas`
+    );
+    return visitasArray.length;
+  }
+
+  /**
+   * Rellena Usuario.ruta donde falte, desde sucursalOrigen o, para el usuario
+   * de la sesión, desde la sucursal_origen del login (el catálogo de usuarios
+   * puede traerla en null).
+   */
+  async repararRutasUsuarios(): Promise<void> {
+    if (!this.realm) return;
+    try {
+      const sesion = await AuthService.restoreSession().catch(() => null);
+      let reparados = 0;
+      this.realm.write(() => {
+        reparados = repararRutasUsuarios(this.realm!, sesion);
+      });
+      if (reparados > 0) {
+        console.log(`[FullSyncService] Ruta reparada en ${reparados} usuario(s)`);
+      }
+    } catch (repairError) {
+      console.error("[FullSyncService] Error al reparar ruta de usuarios:", repairError);
+    }
+  }
+
   async initialize(): Promise<void> {
     if (this.isInitialized && this.realm && !this.realm.isClosed) {
       return;
@@ -56,8 +187,14 @@ class FullSyncService {
       this.realm = await Realm.open({
         path: "FullSyncDB",
         schema: allSchemas,
-        schemaVersion: 68,
+        schemaVersion: 70,
         onMigration: (oldRealm: Realm, newRealm: Realm) => {
+          if (oldRealm.schemaVersion < 70) {
+            // v69 fue una prueba interna de migración (campo Usuario.pruebaMigracion69).
+            // v70 no cambia el schema respecto a v68; solo sube la versión para que los
+            // equipos de prueba que quedaron en v69 puedan abrir sin reinstalar.
+            console.log("[Migration v70] Sin cambios de schema (retira la prueba v69)");
+          }
           if (oldRealm.schemaVersion < 68) {
             console.log("[Migration v68] Agregando tolerancia y umbral de varado a Usuario");
           }
@@ -396,6 +533,9 @@ class FullSyncService {
         "✅ FullSyncService inicializado correctamente (v52 - Tablas de Pedidos)"
       );
 
+      // Reparación: usuarios que quedaron sin ruta
+      await this.repararRutasUsuarios();
+
       // Diagnostico: verificar tablas de pedidos
       try {
         const pedidoCount = this.realm.objects("Pedido").length;
@@ -632,6 +772,7 @@ class FullSyncService {
       let registrosGuardados = 0;
       let registrosActualizados = 0;
       const foliosParaNotificar = new Set<number>();
+      const foliosRetirados = new Set<number>();
       const syncedAr = this.getMexicoNow();
 
       this.realm!.write(() => {
@@ -651,6 +792,35 @@ class FullSyncService {
                   folio,
                   Number(idProductoValue)
                 );
+
+          // Cambio de ruta / eliminado: el servidor devuelve el renglon con su
+          // ruta actual (0 si se elimino). Si ya no es de esta ruta se retira,
+          // salvo que el vendedor lo tenga en atencion/captura sin enviar.
+          if (
+            tipo === "pedidos" &&
+            Number(ruta) > 0 &&
+            Number(row.ruta ?? 0) !== Number(ruta)
+          ) {
+            const retirar = Array.from(pedidos as any).filter(
+              (pedido: any) =>
+                !(
+                  pedido.modificadoLocal === true &&
+                  [
+                    ESTATUS_PEDIDO_EN_ATENCION,
+                    ESTATUS_PEDIDO_EN_CAPTURA,
+                  ].includes(Number(pedido.estatus))
+                )
+            );
+            if (retirar.length > 0) {
+              console.log(
+                `[Incremental] Pedido folio=${folio} producto=${idProductoValue} ya no es de la ruta ${ruta} (ruta actual ${row.ruta}); se retira`
+              );
+              this.realm!.delete(retirar);
+              foliosRetirados.add(folio);
+              registrosActualizados += retirar.length;
+            }
+            continue;
+          }
 
           if (
             tipo === "pedidos" &&
@@ -851,6 +1021,19 @@ class FullSyncService {
             pedido.syncedAt = syncedAr;
             pedido.syncedAr = syncedAr;
             registrosActualizados++;
+          }
+        }
+
+        // Al final, cuando ya se retiraron todos los renglones de cada folio
+        if (foliosRetirados.size > 0) {
+          const visitasRetiradas = retirarVisitasDePedidosRetirados(
+            this.realm!,
+            foliosRetirados
+          );
+          if (visitasRetiradas > 0) {
+            console.log(
+              `[Incremental] ${visitasRetiradas} visitas fuera de agenda retiradas con sus pedidos`
+            );
           }
         }
       });
@@ -1756,12 +1939,26 @@ class FullSyncService {
               let registrosActualizados = 0;
 
               this.realm!.write(() => {
-                // Actualizar/crear clientes del servidor (parcial, no se eliminan locales)
+                // Actualizar/crear clientes del servidor; baja = ya no es de la ruta
                 for (const cliente of clientes) {
                   const existing = this.realm!.objectForPrimaryKey(
                     "ClienteFull",
                     cliente.id
                   ) as any;
+
+                  if (cliente.baja === true) {
+                    // Se conserva si aun tiene pedidos en el movil (p.ej. en atencion).
+                    const tienePedidos =
+                      this.realm!.objects("Pedido").filtered(
+                        "cliente == $0",
+                        Number(cliente.id)
+                      ).length > 0;
+                    if (existing && !tienePedidos) {
+                      this.realm!.delete(existing);
+                      registrosActualizados++;
+                    }
+                    continue;
+                  }
 
                   const clienteData: any = {
                     id: cliente.id,
@@ -1899,6 +2096,8 @@ class FullSyncService {
                     descripcionPuesto: usuario.descripcionPuesto,
                     claveEmpleado: usuario.claveEmpleado,
                     password: usuario.password,
+                    // Igual que la sync completa: ruta = sucursal de origen.
+                    ruta: rutaDesdeSucursalOrigen(usuario) ?? existing?.ruta ?? null,
                     sucursalOrigen:
                       usuario.sucursal_origen ??
                       usuario.sucursalOrigen ??
@@ -2649,6 +2848,19 @@ class FullSyncService {
 
               this.realm!.write(() => {
                 for (const visita of visitasData) {
+                  // Cambio de ruta / eliminada: el servidor devuelve la ruta
+                  // actual (0 si se elimino). Si ya no es de esta ruta se retira.
+                  if (String(visita.ruta ?? "0") !== String(sucursal)) {
+                    const retirar = this.realm!
+                      .objects("Visita")
+                      .filtered("idOriginal == $0", Number(visita.id));
+                    if (retirar.length > 0) {
+                      this.realm!.delete(retirar);
+                      registrosActualizados++;
+                    }
+                    continue;
+                  }
+
                   const fechaVisita = visita.fecha
                     ? new Date(visita.fecha)
                     : new Date();
@@ -2742,11 +2954,11 @@ class FullSyncService {
                 "[Incremental] DetalleVisitas - Enviando visitas pendientes..."
               );
 
-              const detallesVisitas = this.realm!.objects(
+              const pendientes = this.realm!.objects(
                 "DetalleVisitas"
-              ).filtered("sincronizado == false");
+              ).filtered("sincronizado == false").length;
 
-              if (detallesVisitas.length === 0) {
+              if (pendientes === 0) {
                 console.log(
                   "[Incremental] DetalleVisitas - No hay visitas pendientes"
                 );
@@ -2765,89 +2977,19 @@ class FullSyncService {
                 };
               }
 
-              const isValidDate = (date: Date | null | undefined): boolean => {
-                if (!date) return false;
-                const year = date.getFullYear();
-                // Validar que la fecha esté en un rango razonable para evitar DATEDIFF overflow
-                return year >= 1900 && year <= 2100;
-              };
-
-              const formatDateForMexico = (date: Date): string => {
-                const year = date.getFullYear();
-                const month = String(date.getMonth() + 1).padStart(2, "0");
-                const day = String(date.getDate()).padStart(2, "0");
-                const hours = String(date.getHours()).padStart(2, "0");
-                const minutes = String(date.getMinutes()).padStart(2, "0");
-                const seconds = String(date.getSeconds()).padStart(2, "0");
-                return `${year}-${month}-${day} ${hours}:${minutes}:${seconds}`;
-              };
-
-              const nowStr = formatDateForMexico(nowMexico);
-              const visitasArray = Array.from(detallesVisitas)
-                .map((detalle: any) => ({
-                  fechaInicio: isValidDate(detalle.fechaInicio)
-                    ? formatDateForMexico(detalle.fechaInicio)
-                    : nowStr,
-                  fechaFin: isValidDate(detalle.fechaFin)
-                    ? formatDateForMexico(detalle.fechaFin)
-                    : nowStr,
-                  idCliente: detalle.idCliente,
-                  idUsuario: detalle.idUsuario,
-                  idRuta: detalle.idRuta,
-                  tipo: detalle.tipoVisita,
-                }))
-                .filter(
-                  (visita: any) =>
-                    visita.tipo !== null && visita.tipo !== undefined
-                );
-
-              console.log(
-                `[Incremental] DetalleVisitas - Enviando ${visitasArray.length} visitas al servidor (filtradas sin tipo null)`
-              );
-              console.log(
-                "[Incremental] DetalleVisitas arrastre - Payload:",
-                JSON.stringify(visitasArray)
-              );
-
-              const response = await fetchWithTimeout(url, {
-                method: "POST",
-                headers: {
-                  "Content-Type": "application/json",
-                  accept: "application/octet-stream",
-                },
-                body: JSON.stringify(visitasArray),
-              });
-
-              if (!response.ok) {
-                const errorText = await response.text().catch(() => "");
-                throw new Error(
-                  `HTTP ${response.status}: ${errorText || response.statusText}`
-                );
-              }
-
-              const nowSync = this.getMexicoNow();
-              this.realm!.write(() => {
-                for (const detalle of detallesVisitas) {
-                  (detalle as any).syncedAt = nowSync;
-                  (detalle as any).sincronizado = true;
-                }
-              });
-
-              console.log(
-                `[Incremental] DetalleVisitas - ✅ ${visitasArray.length} visitas sincronizadas`
-              );
+              const enviados = await this.enviarDetalleVisitasPendientes(idUsuario);
 
               await BitacoraService.registrarFinSync(idBitacora, {
                 exitoso: true,
-                registrosLeidos: visitasArray.length,
+                registrosLeidos: enviados,
               });
 
               return {
                 tabla: tableName,
                 endpoint: url,
-                registrosLeidos: visitasArray.length,
+                registrosLeidos: enviados,
                 registrosGuardados: 0,
-                registrosActualizados: visitasArray.length,
+                registrosActualizados: enviados,
               };
             } catch (error) {
               const errorMsg =
@@ -3448,6 +3590,7 @@ class FullSyncService {
       );
 
       const result = await orchestrator.executeAll();
+      await this.repararRutasUsuarios();
 
       try {
         const PedidoNotificacionService = (

@@ -15,6 +15,7 @@ type Props = {
   onUseData: () => void;
   onPostpone: () => void;
   onInstall: () => void;
+  onClose: () => void;
 };
 
 const formatBytes = (bytes?: number | null): string => {
@@ -32,7 +33,7 @@ const titleForPhase = (phase: AppUpdatePhase): string => {
   return "Nueva versión disponible";
 };
 
-export default function AppUpdateModal({ state, onUseData, onPostpone, onInstall }: Props) {
+export default function AppUpdateModal({ state, onUseData, onPostpone, onInstall, onClose }: Props) {
   const update = state.update;
   const visible = Boolean(update && state.blocking && state.phase !== "idle");
   if (!update) return null;
@@ -43,19 +44,34 @@ export default function AppUpdateModal({ state, onUseData, onPostpone, onInstall
   const isPermission = state.phase === "awaiting_install_permission";
   const isInstalling = state.phase === "installing";
   const isError = state.phase === "error";
+  const canClose = !update.forzarInmediata;
+
+  const handleClose = () => {
+    if (isWaitingForData || isError) onPostpone();
+    else if (canClose) onClose();
+  };
 
   return (
     <Modal
       visible={visible}
       transparent
       animationType="fade"
-      onRequestClose={() => {
-        if (isWaitingForData || isError) onPostpone();
-      }}
+      onRequestClose={handleClose}
     >
       <View style={styles.backdrop}>
         <View style={styles.card}>
-          <Text style={styles.title}>{titleForPhase(state.phase)}</Text>
+          {canClose ? (
+            <TouchableOpacity
+              style={styles.closeButton}
+              onPress={handleClose}
+              accessibilityRole="button"
+              accessibilityLabel="Cerrar"
+              hitSlop={{ top: 12, bottom: 12, left: 12, right: 12 }}
+            >
+              <Text style={styles.closeButtonText}>✕</Text>
+            </TouchableOpacity>
+          ) : null}
+          <Text style={[styles.title, canClose && styles.titleWithClose]}>{titleForPhase(state.phase)}</Text>
           <Text style={styles.version}>Versión {update.versionApp} ({update.versionCode})</Text>
 
           {update.notas ? <Text style={styles.notes}>{update.notas}</Text> : null}
@@ -143,6 +159,25 @@ const styles = StyleSheet.create({
     ...TYPOGRAPHY.h2,
     color: COLORS.textPrimary,
     marginBottom: SPACING.xs,
+  },
+  titleWithClose: {
+    paddingRight: 36,
+  },
+  closeButton: {
+    position: "absolute",
+    top: SPACING.s,
+    right: SPACING.s,
+    width: 36,
+    height: 36,
+    borderRadius: 18,
+    alignItems: "center",
+    justifyContent: "center",
+    zIndex: 1,
+  },
+  closeButtonText: {
+    fontSize: 20,
+    color: COLORS.textSecondary,
+    fontWeight: "700",
   },
   version: {
     ...TYPOGRAPHY.body,

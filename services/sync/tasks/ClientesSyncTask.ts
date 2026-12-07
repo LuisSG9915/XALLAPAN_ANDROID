@@ -40,8 +40,29 @@ export class ClientesSyncTask extends SyncTask {
 
       console.log(`[ClientesSyncTask] Leídos ${registrosLeidos} clientes`);
 
+      // La full es la lista completa de la ruta: se retiran los clientes que
+      // ya no vienen (cambio de ruta, suspendidos), salvo los que aun tienen
+      // pedidos en el movil.
+      const idsServidor = new Set<number>(
+        (Array.isArray(clientes) ? clientes : []).map((c: any) => Number(c.id))
+      );
+      const clientesConPedidos = new Set<number>(
+        Array.from(this.realm.objects("Pedido")).map((p: any) => Number(p.cliente))
+      );
+
       // Sincronizar con Realm
       this.realm.write(() => {
+        const sobrantes = this.realm
+          .objects("ClienteFull")
+          .filter(
+            (c: any) =>
+              !idsServidor.has(Number(c.id)) && !clientesConPedidos.has(Number(c.id))
+          );
+        if (sobrantes.length > 0) {
+          console.log(`[ClientesSyncTask] Se retiran ${sobrantes.length} clientes que ya no son de la ruta`);
+          this.realm.delete(sobrantes);
+        }
+
         for (const cliente of clientes) {
           const existing = this.realm.objectForPrimaryKey("ClienteFull", cliente.id);
 

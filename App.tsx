@@ -526,6 +526,7 @@ function App() {
         onUseData={() => AppUpdateService.autorizarDatos()}
         onPostpone={() => AppUpdateService.posponerDatos()}
         onInstall={() => AppUpdateService.instalarActualizacion()}
+        onClose={() => AppUpdateService.cerrarVentana()}
       />
     </SafeAreaProvider>
   );
@@ -1368,7 +1369,7 @@ function AppContent({ navigation, servicesReady }: { navigation: any; servicesRe
 
         {/* Footer Info */}
         <View style={styles.footer}>
-          <Text style={styles.footerText}>{APP_NAME} v1.6.3</Text>
+          <Text style={styles.footerText}>{APP_NAME} v{DeviceInfo.getVersion()} ({DeviceInfo.getBuildNumber()})</Text>
         </View>
       </ScrollView>
 

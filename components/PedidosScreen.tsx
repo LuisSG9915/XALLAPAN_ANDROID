@@ -28,6 +28,7 @@ interface PedidoAgrupado extends Pedido {
 
 import AuthService from "../services/AuthService";
 import FullSyncService from "../services/FullSyncService";
+import { rutaDesdeSucursalOrigen } from "../services/usuarioRuta";
 import LocationService, { LocationCoordinates, calcularDistancia } from "../services/LocationService";
 import { COLORS, SPACING, BORDER_RADIUS, SHADOWS, TYPOGRAPHY } from "../theme/theme";
 
@@ -135,6 +136,15 @@ export default function PedidosScreen({ navigation }: { navigation: any }) {
             ruta = parseInt(String(u.ruta));
             console.log(`[PedidosScreen] Ruta obtenida de Realm: ${ruta}`);
           }
+        }
+      }
+
+      if (!ruta || ruta === 0) {
+        // Fallback: sucursal_origen de la sesión (el catálogo de usuarios puede traerla en null)
+        const rutaSesion = rutaDesdeSucursalOrigen(user);
+        if (rutaSesion) {
+          ruta = parseInt(rutaSesion);
+          console.log(`[PedidosScreen] Ruta obtenida de sucursal_origen de sesion: ${ruta}`);
         }
       }
 

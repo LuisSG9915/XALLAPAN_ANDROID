@@ -56,7 +56,10 @@ export default function LoginScreen({ navigation }: any) {
     try {
       const user = await AuthService.login(usuario.trim(), password.trim());
       await AppUpdateService.verificarActualizacion(true, "login");
-      if (AppUpdateService.getState().blocking) {
+      // Solo una actualización inmediata detiene el login. Las demás se muestran
+      // con opción de cerrar y la sincronización inicial continúa: si se cortaba
+      // aquí, la sesión quedaba guardada pero el móvil sin datos.
+      if (AppUpdateService.getState().update?.forzarInmediata) {
         setLoading(false);
         return;
       }

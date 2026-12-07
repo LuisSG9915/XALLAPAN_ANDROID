@@ -16,8 +16,12 @@ import { canRequestPackageInstalls, installApk, openInstallSettings } from "./Ap
 import { APP_NAME } from "../theme/theme";
 
 const API_BASE_URL = "https://api.cbinformatica.net:9031";
-const GITHUB_LATEST_RELEASE_URL = "https://api.github.com/repos/LuisSG9915/XALLAPAN_ANDROID/releases/latest";
-const GITHUB_MANIFEST_ASSET = "update.json";
+// Descarga directa de archivos del último release. No se usa api.github.com porque sin
+// autenticación permite solo 60 consultas por hora por IP pública, y todos los móviles de
+// una misma red comparten esa cuota: al agotarse, GitHub responde 403 y nadie se actualiza.
+const GITHUB_RELEASES_URL = "https://github.com/LuisSG9915/XALLAPAN_ANDROID/releases";
+const GITHUB_MANIFEST_URL = `${GITHUB_RELEASES_URL}/latest/download/update.json`;
+const GITHUB_APK_ASSET = "app-release.apk";
 const APPLICATION_ID = "com.awesomeproject";
 const CHANNEL_ID = "actualizaciones-app";
 const NOTIFIED_VERSION_KEY = "@xallapan/actualizacion_version_notificada";
@@ -127,7 +131,7 @@ class AppUpdateService {
         this.esWifi(network) &&
         ["available", "awaiting_data_consent", "deferred", "error"].includes(this.state.phase);
       if (canStartDownload) {
-        void this.iniciarDescarga(update, false, this.state.blocking);
+        void this.iniciarDescarga(update, false);
       }
     });
 
@@ -143,7 +147,15 @@ class AppUpdateService {
     force = false,
     context: UpdateCheckContext = "foreground",
   ): Promise<AppUpdate | null> {
-    if (this.consultaEnCurso) return this.consultaEnCurso;
+    if (this.consultaEnCurso) {
+      // Otra revisión ya está en curso (p. ej. la de inicio): se reutiliza su resultado, pero si
+      // este contexto exige mostrar la ventana (sesión restaurada, login), se abre igualmente.
+      const enCurso = await this.consultaEnCurso;
+      if (enCurso && this.debeBloquear(enCurso, context) && !this.state.blocking) {
+        this.setState({ blocking: true });
+      }
+      return enCurso;
+    }
 
     this.consultaEnCurso = this.verificarActualizacionInterno(force, context);
     try {
@@ -156,7 +168,7 @@ class AppUpdateService {
   async autorizarDatos(): Promise<void> {
     const update = this.state.update;
     if (!update) return;
-    await this.iniciarDescarga(update, true, this.state.blocking);
+    await this.iniciarDescarga(update, true);
   }
 
   async posponerDatos(): Promise<void> {
@@ -169,6 +181,16 @@ class AppUpdateService {
     ]);
     this.setState({ phase: "deferred", blocking: false, error: null });
     void this.registrarEvento(update, "pospuesta_datos");
+  }
+
+  /**
+   * Cierra la ventana (botón X / atrás) sin cancelar la descarga ni la instalación pendiente.
+   * Una actualización con forzarInmediata no se puede cerrar.
+   */
+  cerrarVentana(): void {
+    const update = this.state.update;
+    if (!update || update.forzarInmediata) return;
+    this.setState({ blocking: false });
   }
 
   async instalarActualizacion(): Promise<void> {
@@ -258,12 +280,14 @@ class AppUpdateService {
         [LAST_TARGET_VERSION_KEY, String(actualizacion.versionCode)],
       ]);
 
+      // Una revisión posterior (al volver a la app, sondeo) no cierra la ventana ya abierta para la misma versión.
+      const yaVisible = this.state.blocking && this.state.update?.versionCode === actualizacion.versionCode;
       this.setState({
         update: actualizacion,
         phase: "available",
         progress: 0,
         networkType: network?.type ?? null,
-        blocking: this.debeBloquear(actualizacion, context),
+        blocking: yaVisible || this.debeBloquear(actualizacion, context),
         localPath: null,
         error: null,
       });
@@ -301,7 +325,7 @@ class AppUpdateService {
     }
 
     if (this.esWifi(network)) {
-      await this.iniciarDescarga(update, false, this.debeBloquear(update, context));
+      await this.iniciarDescarga(update, false);
       return;
     }
 
@@ -313,18 +337,17 @@ class AppUpdateService {
     this.setState({
       phase: "awaiting_data_consent",
       networkType: network?.type ?? null,
-      blocking: this.debeBloquear(update, context),
+      blocking: this.state.blocking,
     });
   }
 
   private async iniciarDescarga(
     update: AppUpdate,
     autorizadaPorUsuario: boolean,
-    blocking: boolean,
   ): Promise<string | null> {
     if (this.descargaEnCurso) return this.descargaEnCurso;
 
-    this.descargaEnCurso = this.descargar(update, autorizadaPorUsuario, blocking);
+    this.descargaEnCurso = this.descargar(update, autorizadaPorUsuario);
     try {
       return await this.descargaEnCurso;
     } finally {
@@ -335,7 +358,6 @@ class AppUpdateService {
   private async descargar(
     update: AppUpdate,
     autorizadaPorUsuario: boolean,
-    blocking: boolean,
   ): Promise<string | null> {
     const network = await fetchNetwork().catch(() => null);
     if (!this.esWifi(network) && !autorizadaPorUsuario) {
@@ -352,13 +374,13 @@ class AppUpdateService {
         if (await this.archivoValido(path, Number(existing.size), update)) {
           await AsyncStorage.setItem(DEFERRED_VERSION_KEY, "");
           await AsyncStorage.setItem(DEFERRED_UNTIL_KEY, "0");
-          this.setState({ phase: "ready_to_install", progress: 1, localPath: path, blocking, error: null });
+          this.setState({ phase: "ready_to_install", progress: 1, localPath: path, error: null });
           return path;
         }
         await unlink(path);
       }
 
-      this.setState({ phase: "downloading", progress: 0, localPath: path, blocking, error: null });
+      this.setState({ phase: "downloading", progress: 0, localPath: path, error: null });
       void this.registrarEvento(update, "descarga_iniciada");
       let lastProgressAt = 0;
       const download = downloadFile({
@@ -373,7 +395,7 @@ class AppUpdateService {
           if (now - lastProgressAt < 250 && bytesWritten < contentLength) return;
           lastProgressAt = now;
           const progress = contentLength > 0 ? bytesWritten / contentLength : 0;
-          this.setState({ phase: "downloading", progress, localPath: path, blocking });
+          this.setState({ phase: "downloading", progress, localPath: path });
         },
       });
       const result = await download.promise;
@@ -391,12 +413,13 @@ class AppUpdateService {
         [DEFERRED_VERSION_KEY, ""],
         [DEFERRED_UNTIL_KEY, "0"],
       ]);
-      this.setState({ phase: "ready_to_install", progress: 1, localPath: path, blocking, error: null });
+      this.setState({ phase: "ready_to_install", progress: 1, localPath: path, error: null });
       void this.registrarEvento(update, "descargada");
       await this.mostrarNotificacionLista(update);
       return path;
     } catch (error: any) {
-      this.setState({ phase: "error", localPath: path, blocking: false, error: error?.message || "No fue posible descargar la actualización." });
+      // No se toca "blocking": si la ventana está abierta, sigue visible con el error y "Continuar temporalmente".
+      this.setState({ phase: "error", localPath: path, error: error?.message || "No fue posible descargar la actualización." });
       void this.registrarEvento(update, "error", error?.message);
       return null;
     }
@@ -501,7 +524,8 @@ class AppUpdateService {
           method: "POST",
           headers: { accept: "application/json", "content-type": "application/json" },
           body: JSON.stringify({
-            idActualizacion: update.id > 0 ? update.id : null,
+            // Las versiones vienen de GitHub, no de cat_actualizaciones: enviar su número violaría la llave foránea.
+            idActualizacion: null,
             idInstalacion: await this.obtenerIdInstalacion(),
             versionCodeInstalada: Number(DeviceInfo.getBuildNumber()),
             versionCodeObjetivo: update.versionCode,
@@ -549,56 +573,30 @@ class AppUpdateService {
 
   private async consultarUltimoRelease(): Promise<AppUpdate | null> {
     const response = await fetchWithTimeout(
-      GITHUB_LATEST_RELEASE_URL,
-      { headers: { accept: "application/vnd.github+json" } },
+      GITHUB_MANIFEST_URL,
+      { headers: { accept: "application/json" } },
       10000,
     );
     if (response.status === 404) return null;
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
-    const release = await response.json();
-    return this.actualizacionDesdeRelease(release);
+    const manifest = await response.json();
+    return this.actualizacionDesdeManifiesto(manifest);
   }
 
-  private async actualizacionDesdeRelease(release: any): Promise<AppUpdate | null> {
-    if (!release || typeof release !== "object") return null;
-    const assets = Array.isArray(release.assets) ? release.assets : [];
-    const apk = assets.find((asset: any) => String(asset?.name ?? "").toLowerCase().endsWith(".apk"));
-    if (!apk?.browser_download_url) return null;
+  private actualizacionDesdeManifiesto(manifest: any): AppUpdate | null {
+    if (!manifest || typeof manifest !== "object") return null;
+    const versionCode = Number(manifest.versionCode ?? manifest.VersionCode);
+    const versionApp = String(manifest.versionApp ?? manifest.VersionApp ?? "");
+    if (!Number.isFinite(versionCode) || versionCode <= 0) return null;
 
-    let manifest: any = null;
-    const manifestAsset = assets.find((asset: any) => asset?.name === GITHUB_MANIFEST_ASSET);
-    if (manifestAsset?.browser_download_url) {
-      manifest = await fetchWithTimeout(
-        manifestAsset.browser_download_url,
-        { headers: { accept: "application/json" } },
-        8000,
-      )
-        .then((res) => (res.ok ? res.json() : null))
-        .catch(() => null);
-    }
-
-    const tagInfo = this.parsearTagRelease(String(release.tag_name ?? ""));
+    const tag = encodeURIComponent(`v${versionApp}+${versionCode}`);
     return this.normalizarActualizacion({
       plataforma: "android",
-      ...(manifest ?? {}),
-      id: release.id,
-      versionCode: manifest?.versionCode ?? manifest?.VersionCode ?? tagInfo.versionCode,
-      versionApp: manifest?.versionApp ?? manifest?.VersionApp ?? tagInfo.versionApp,
-      downloadUrl: apk.browser_download_url,
-      tamanoBytes: manifest?.tamanoBytes ?? manifest?.TamanoBytes ?? apk.size ?? null,
-      notas: manifest?.notas ?? manifest?.Notas ?? release.body ?? null,
-      fechaDespliegueUtc: manifest?.fechaDespliegueUtc ?? release.published_at ?? null,
+      ...manifest,
+      // El versionCode identifica la versión (para notificaciones y bitácora local).
+      id: versionCode,
+      downloadUrl: manifest.downloadUrl ?? manifest.DownloadUrl ?? `${GITHUB_RELEASES_URL}/download/${tag}/${GITHUB_APK_ASSET}`,
     });
-  }
-
-  private parsearTagRelease(tag: string): { versionCode: number; versionApp: string } {
-    const limpio = tag.trim().replace(/^v/i, "");
-    const [versionApp, build] = limpio.split("+");
-    let versionCode = Number.parseInt(build ?? "", 10);
-    if (!Number.isFinite(versionCode) || versionCode <= 0) {
-      versionCode = Number.parseInt(versionApp, 10);
-    }
-    return { versionCode, versionApp };
   }
 
   private normalizarActualizacion(row: any): AppUpdate | null {
@@ -616,7 +614,7 @@ class AppUpdateService {
       downloadUrl,
       sha256: row.sha256 ?? row.Sha256 ?? null,
       tamanoBytes: this.toNullableNumber(row.tamanoBytes ?? row.TamanoBytes),
-      obligatoria: this.toBoolean(row.obligatoria ?? row.Obligatoria, true),
+      obligatoria: this.toBoolean(row.obligatoria ?? row.Obligatoria, false),
       forzarInmediata: this.toBoolean(row.forzarInmediata ?? row.ForzarInmediata, false),
       permitirPosponerDatos: this.toBoolean(row.permitirPosponerDatos ?? row.PermitirPosponerDatos, true),
       fechaDespliegueUtc: row.fechaDespliegueUtc ?? row.FechaDespliegueUtc ?? null,
@@ -630,7 +628,6 @@ class AppUpdateService {
   }
 
   private async debeNotificar(update: AppUpdate, context: UpdateCheckContext): Promise<boolean> {
-    if (context === "poll") return false;
     if (update.forzarInmediata && context === "notification") return true;
     const notifiedVersion = Number(await AsyncStorage.getItem(NOTIFIED_VERSION_KEY));
     return notifiedVersion !== update.versionCode;

@@ -1,4 +1,36 @@
-import { integrarPedidosEnAgenda, FilaAgenda, FilaPedidoAgenda } from "../components/cumplimientoAgenda";
+import {
+  descartarVisitasPedidoSinPedido,
+  integrarPedidosEnAgenda,
+  FilaAgenda,
+  FilaPedidoAgenda,
+} from "../components/cumplimientoAgenda";
+
+describe("descartarVisitasPedidoSinPedido", () => {
+  const visitas = [
+    { id: "agenda", idOriginal: 2323399, tipo: 1, visitado: 0 },
+    { id: "pedido-279", idOriginal: 279, tipo: 99, visitado: 0 }, // pedido cambiado a otra ruta
+    { id: "pedido-500", idOriginal: 500, tipo: 99, visitado: 0 }, // pedido vigente
+    { id: "pedido-600", idOriginal: 600, tipo: 99, visitado: 1 }, // ya atendido
+  ];
+
+  it("quita la tarjeta de pedido cuyo folio ya no esta en el movil", () => {
+    const resultado = descartarVisitasPedidoSinPedido(visitas, new Set([500]));
+    expect(resultado.map((v) => v.id)).toEqual(["agenda", "pedido-500", "pedido-600"]);
+  });
+
+  it("conserva visitas reales aunque no haya pedidos", () => {
+    const resultado = descartarVisitasPedidoSinPedido(visitas, new Set());
+    expect(resultado.map((v) => v.id)).toEqual(["agenda", "pedido-600"]);
+  });
+
+  it("acepta tipo e idOriginal como texto", () => {
+    const resultado = descartarVisitasPedidoSinPedido(
+      [{ idOriginal: "500", tipo: "99", visitado: 0 }],
+      new Set([500]),
+    );
+    expect(resultado).toHaveLength(1);
+  });
+});
 
 type FilaVisitaPrueba = FilaAgenda & { id: string; orden: number; ruta?: string };
 type FilaPedidoPrueba = FilaPedidoAgenda & { id: string };

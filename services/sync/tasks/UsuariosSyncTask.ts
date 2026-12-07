@@ -1,4 +1,5 @@
 import Realm, { UpdateMode } from "realm";
+import { rutaDesdeSucursalOrigen } from "../../usuarioRuta";
 import { SyncTask, SyncTaskResult } from "../SyncTask";
 import { UsuarioSchema } from "../../RealmSchemas";
 
@@ -75,7 +76,7 @@ export class UsuariosSyncTask extends SyncTask {
             descripcionPuesto: toStringOrNull(usuario.descripcionPuesto),
             claveEmpleado: toStringOrNull(usuario.claveEmpleado),
             password: toStringOrNull(usuario.password),
-            ruta: toStringOrNull(usuario.sucursal_origen ?? usuario.sucursalOrigen),
+            ruta: rutaDesdeSucursalOrigen(usuario) ?? toStringOrNull(existing?.ruta),
             sucursalOrigen: usuario.sucursal_origen ?? usuario.sucursalOrigen ?? null,
             sucursalNombre: toStringOrNull(usuario.sucursal_nombre ?? usuario.sucursalNombre),
             metros: usuario.metros ?? null,

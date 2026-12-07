@@ -31,6 +31,21 @@ class DetalleVisitasService {
     return this.realm;
   }
 
+  /**
+   * Sube en segundo plano las visitas pendientes en cuanto se cierra una, para
+   * no depender de la siguiente sincronización parcial (cada 3 min). Si falla
+   * (sin señal, etc.), el registro sigue pendiente y lo sube la parcial.
+   */
+  private subirPendientes(idUsuario: number | null | undefined): void {
+    import("./FullSyncService")
+      .then(({ default: FullSyncService }) =>
+        FullSyncService.enviarDetalleVisitasPendientes(idUsuario ?? undefined),
+      )
+      .catch((error) =>
+        console.warn("[DetalleVisitas] No se pudo subir la visita al cerrar; se reintenta en la parcial:", error),
+      );
+  }
+
   async iniciarVisita(
     idCliente: number,
     idUsuario: number,
@@ -75,9 +90,11 @@ class DetalleVisitasService {
       const realm = this.getRealm();
       const now = new Date();
 
+      let idUsuario: number | null = null;
       realm.write(() => {
         const detalle = realm.objectForPrimaryKey("DetalleVisitas", detalleId);
         if (detalle) {
+          idUsuario = (detalle as any).idUsuario ?? null;
           (detalle as any).fechaFin = now;
           if (tipoVisita !== undefined) {
             (detalle as any).tipoVisita = tipoVisita;
@@ -91,6 +108,7 @@ class DetalleVisitasService {
         }
       });
 
+      if (idUsuario !== null) this.subirPendientes(idUsuario);
       return true;
     } catch (error) {
       console.error("[DetalleVisitas] ❌ Error al finalizar visita:", error);
@@ -131,6 +149,7 @@ class DetalleVisitasService {
         fechaFin: now,
       });
 
+      this.subirPendientes(idUsuario);
       return detalleId;
     } catch (error) {
       console.error("[DetalleVisitas] ❌ Error al registrar visita completa:", error);

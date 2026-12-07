@@ -49,7 +49,27 @@ export class VisitasIncrementalSucursalPiboteSyncTask extends SyncTask {
       let registrosActualizados = 0;
       const nowMexico = this.getMexicoNow();
 
+      // La full trae toda la agenda de la ruta de hoy a hoy+4. Lo que haya en
+      // esa ventana y ya no venga (cambio de ruta, eliminado) se retira.
+      // Solo visitas del servidor (idOriginal > 0); las manuales se conservan.
+      const desde = new Date();
+      desde.setHours(0, 0, 0, 0);
+      const hasta = new Date(desde);
+      hasta.setDate(hasta.getDate() + 5);
+      const idsServidor = new Set<number>(
+        (Array.isArray(visitasData) ? visitasData : []).map((v: any) => Number(v.id))
+      );
+
       this.realm.write(() => {
+        const sobrantes = this.realm
+          .objects("Visita")
+          .filtered("idOriginal > 0 AND fecha >= $0 AND fecha < $1", desde, hasta)
+          .filter((v: any) => !idsServidor.has(Number(v.idOriginal)));
+        if (sobrantes.length > 0) {
+          console.log(`[VisitasIncrementalSucursalPibote] Se retiran ${sobrantes.length} visitas que ya no son de la ruta`);
+          this.realm.delete(sobrantes);
+        }
+
         for (const visita of visitasData) {
           const fechaVisita = visita.fecha ? new Date(visita.fecha) : new Date();
           const fechaStr = fechaVisita.toISOString().split("T")[0];
