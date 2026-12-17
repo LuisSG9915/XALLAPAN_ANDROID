@@ -83,6 +83,10 @@ export interface CorteTicketData {
     envPrestado: number;
     envPrestadoEco: number;
     cambiadosPorProducto: Array<{ descripcionCorta: string; claveProd: number; cantidadEntrada: number }>;
+    intercambioPorProducto?: Array<{ descripcion: string; claveProd: number; cantidad: number }>;
+    prestamoPorProducto?: Array<{ descripcion: string; claveProd: number; cantidad: number }>;
+    recuperadosPorProducto?: Array<{ descripcion: string; claveProd: number; cantidad: number }>;
+    envasesVendidosPorProducto?: Array<{ descripcion: string; claveProd: number; cantidad: number }>;
   };
 }
 
@@ -461,21 +465,39 @@ class TicketPrinter {
     lines.push(this.separator("-", width));
     lines.push(this.leftRight("Concepto", "Cant", width));
     const env = data.envases;
-    lines.push(this.leftRight("Env Vendido Xal", env ? String(env.envVendido) : "---", width));
-    lines.push(this.leftRight("Env Vendido Eco", env ? String(env.envVendidoEco) : "---", width));
-    lines.push(this.leftRight("Env Cambiado", env ? String(env.envCambiado) : "---", width));
-    lines.push(this.leftRight("Env Prestado", env ? String(env.envPrestado) : "---", width));
-    lines.push(this.leftRight("Env Prestado Eco", env ? String(env.envPrestadoEco) : "---", width));
-    if (env && env.cambiadosPorProducto.length > 0) {
-      lines.push("");
-      lines.push("[B]ENV RECIBIDOS");
-      lines.push(this.separator("-", width));
-      lines.push(this.leftRight("Producto", "Cant", width));
-      env.cambiadosPorProducto.forEach((item) => {
-        const desc = item.descripcionCorta.substring(0, width - 6);
-        lines.push(this.leftRight(desc, String(item.cantidadEntrada), width));
+    const vendidos = env?.envasesVendidosPorProducto ?? [];
+    if (vendidos.length > 0) {
+      vendidos.forEach((item) => {
+        const desc = `Env Vendido ${item.descripcion}`.substring(0, width - 6);
+        lines.push(this.leftRight(desc, String(item.cantidad), width));
       });
+    } else {
+      lines.push(this.leftRight("Env Vendido", "---", width));
     }
+    const section = (
+      titulo: string,
+      items: Array<{ descripcion: string; cantidad: number }> | undefined,
+      prefijo = "",
+    ) => {
+      if (!items || items.length === 0) return;
+      lines.push("");
+      lines.push(`[B]${titulo}`);
+      lines.push(this.separator("-", width));
+      lines.push(this.leftRight("Concepto", "Cant", width));
+      items.forEach((item) => {
+        const desc = `${prefijo}${item.descripcion}`.substring(0, width - 6);
+        lines.push(this.leftRight(desc, String(item.cantidad), width));
+      });
+    };
+    section("CAMBIADO", env?.intercambioPorProducto);
+    if (env && env.cambiadosPorProducto.length > 0) {
+      section(
+        "ENVASES",
+        env.cambiadosPorProducto.map((i) => ({ descripcion: i.descripcionCorta, cantidad: i.cantidadEntrada })),
+      );
+    }
+    section("PRESTAMO", env?.prestamoPorProducto);
+    section("ENV RECUPERADOS", env?.recuperadosPorProducto, "Envase de ");
     lines.push("");
 
     // Inventario a bordo

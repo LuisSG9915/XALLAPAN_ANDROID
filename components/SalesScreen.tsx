@@ -177,7 +177,8 @@ export default function SalesScreen({ route }: { route?: any }) {
   const [productosBase, setProductosBase] = useState<any[]>([]);
   const [processingVenta, setProcessingVenta] = useState(false);
   const [clientesEntregaDia, setClientesEntregaDia] = useState<Cliente[]>([]);
-  const [currentDetalleVisitaId, setCurrentDetalleVisitaId] = useState<string | null>(null);
+  // Visita confirmada pero aún no registrada: se registra al completar la venta.
+  const visitaPendienteRef = useRef<{ idCliente: number; inicio: Date } | null>(null);
   const [validandoUbicacion, setValidandoUbicacion] = useState(false);
   // Precisión del fix GPS en curso, para mostrar progreso vivo mientras valida
   // (p. ej. "±38 m") en vez de un spinner mudo que desespera al vendedor.
@@ -1492,24 +1493,8 @@ export default function SalesScreen({ route }: { route?: any }) {
       } else {
         console.log("[Sales] Cliente sin ubicación, permitiendo venta sin validación GPS");
         // Si el cliente no tiene ubicación, permitir la venta sin validación
-        // Registrar inicio de visita en DetalleVisitas
-        console.log("[Sales] Registrando inicio de visita en DetalleVisitas...");
-        try {
-          const detalleId = await DetalleVisitasService.getInstance().iniciarVisita(
-            clientePendienteVisita.id,
-            currentUser?.id || 0,
-            currentSucursal,
-            1,
-          );
-          console.log("[Sales] Visita registrada con ID:", detalleId);
-          setCurrentDetalleVisitaId(detalleId);
-          console.log(`[Sales] ✅ Visita iniciada con ID: ${detalleId}`);
-        } catch (error) {
-          console.error("[Sales] ⚠️ Error al registrar inicio de visita:", error);
-        }
-
-        // Marcar la visita agendada del día como visitada (consulta directa a BD)
-        await marcarVisitaAgendadaComoVisitada(clientePendienteVisita.id);
+        // La visita se registra hasta completar la venta (ver processSale)
+        visitaPendienteRef.current = { idCliente: clientePendienteVisita.id, inicio: new Date() };
 
         // Continuar con el proceso de venta
         setSelectedClient(clientePendienteVisita);
@@ -1524,24 +1509,8 @@ export default function SalesScreen({ route }: { route?: any }) {
         return;
       }
 
-      // Registrar inicio de visita en DetalleVisitas
-      console.log("[Sales] Registrando inicio de visita en DetalleVisitas...");
-      try {
-        const detalleId = await DetalleVisitasService.getInstance().iniciarVisita(
-          clientePendienteVisita.id,
-          currentUser?.id || 0,
-          currentSucursal,
-          1,
-        );
-        console.log("[Sales] Visita registrada con ID:", detalleId);
-        setCurrentDetalleVisitaId(detalleId);
-        console.log(`[Sales] ✅ Visita iniciada con ID: ${detalleId}`);
-      } catch (error) {
-        console.error("[Sales] ⚠️ Error al registrar inicio de visita:", error);
-      }
-
-      // Marcar la visita agendada del día como visitada (consulta directa a BD)
-      await marcarVisitaAgendadaComoVisitada(clientePendienteVisita.id);
+      // La visita se registra hasta completar la venta (ver processSale)
+      visitaPendienteRef.current = { idCliente: clientePendienteVisita.id, inicio: new Date() };
     }
 
     setSelectedClient(clientePendienteVisita);
@@ -2975,15 +2944,23 @@ export default function SalesScreen({ route }: { route?: any }) {
         })
         .catch((err) => console.error("[Sales] ⚠️ Error en impresión en segundo plano:", err));
 
-      // Finalizar visita si existe con tipoVisita=1 (Venta)
-      if (currentDetalleVisitaId) {
+      // Registrar visita (tipoVisita=1, Venta) solo al completar la venta
+      const visitaPend = visitaPendienteRef.current;
+      if (visitaPend && visitaPend.idCliente === client.id) {
         try {
-          await DetalleVisitasService.getInstance().finalizarVisita(currentDetalleVisitaId, 1);
-          console.log(`[Sales] ✅ Visita finalizada con tipo Venta: ${currentDetalleVisitaId}`);
-          setCurrentDetalleVisitaId(null);
+          const detalleId = await DetalleVisitasService.getInstance().registrarVisitaCompleta(
+            client.id,
+            currentUser?.id || 0,
+            currentSucursal,
+            1,
+            visitaPend.inicio,
+          );
+          console.log(`[Sales] ✅ Visita registrada al completar venta: ${detalleId}`);
+          await marcarVisitaAgendadaComoVisitada(client.id);
         } catch (error) {
-          console.error("[Sales] ⚠️ Error al finalizar visita:", error);
+          console.error("[Sales] ⚠️ Error al registrar visita:", error);
         }
+        visitaPendienteRef.current = null;
       }
 
       // Limpiar formulario

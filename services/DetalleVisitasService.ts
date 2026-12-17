@@ -121,6 +121,7 @@ class DetalleVisitasService {
     idUsuario: number,
     idRuta: number,
     tipoVisita?: number,
+    fechaInicio?: Date,
   ): Promise<string | null> {
     try {
       const realm = this.getRealm();
@@ -130,7 +131,7 @@ class DetalleVisitasService {
       realm.write(() => {
         realm.create("DetalleVisitas", {
           id: detalleId,
-          fechaInicio: now,
+          fechaInicio: fechaInicio ?? now,
           fechaFin: now,
           idCliente,
           idUsuario,

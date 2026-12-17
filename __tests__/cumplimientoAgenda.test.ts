@@ -140,6 +140,17 @@ describe("integrarPedidosEnAgenda", () => {
     expect(fila.pedidoFolios).toEqual([5001]);
   });
 
+  it("pedido completado marca como visitada una visita agendada pendiente", () => {
+    const resultado = integrarPedidosEnAgenda(
+      [visitaReal({ visitado: 0 })],
+      [pedidoCentral({ visitado: 1 })],
+    );
+
+    const fila = resultado[0];
+    expect(fila.visitado).toBe(1);
+    expect(fila.tienePedidoPendiente).toBe(false);
+  });
+
   it("usa nombre/domicilio del pedido solo como fallback cuando la agenda no los tiene", () => {
     const sinNombre = integrarPedidosEnAgenda(
       [visitaReal({ nombreCliente: undefined, domicilio: undefined })],

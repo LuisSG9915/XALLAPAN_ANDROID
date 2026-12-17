@@ -22,7 +22,7 @@ const ESTATUS_PEDIDO_CONFIRMADO = 3;
 const ESTATUS_PEDIDO_EN_ATENCION = 5;
 const ESTATUS_PEDIDO_EN_CAPTURA = 10;
 const ESTADOS_PEDIDO_FINALES = [2, 6, 7, 9];
-const ARRASTRE_REQUEST_TIMEOUT_MS = 3000;
+const ARRASTRE_REQUEST_TIMEOUT_MS = 15000;
 
 class FullSyncService {
   private realm: Realm | null = null;
@@ -1265,9 +1265,18 @@ class FullSyncService {
 
       // 3. Descargar ventas incrementales para traer el no_venta que el servidor
       //    acaba de asignar (el SP de arrastre inserta en detalle_ventas de forma
-      //    síncrona). Solo si se envió algo, y sin bloquear la UI.
-      if (ventasResult.success && ventasResult.sent > 0) {
-        void this.syncVentasIncremental(sucursal, idUsuario, "manual")
+      //    síncrona). Siempre al final de la post-venta (aunque sent sea 0, p. ej. si
+      //    el background ya envió la venta), usando el cursor de la última sync
+      //    exitosa (no endpoint full). Sin bloquear la UI.
+      if (ventasResult.success) {
+        void (async () => {
+          // Una descarga en curso pudo iniciar antes del envío: esperarla y
+          // volver a pedir para no quedarnos con una respuesta sin el no_venta.
+          if (this.ventasIncrementalInFlight) {
+            await this.ventasIncrementalInFlight.catch(() => undefined);
+          }
+          return this.syncVentasIncremental(sucursal, idUsuario, "manual");
+        })()
           .then((r) =>
             console.log(
               `[FullSync-PostVenta] Ventas incrementales: leídos=${r.registrosLeidos}, actualizados=${r.registrosActualizados}`
@@ -5387,7 +5396,7 @@ class FullSyncService {
       this.realm.objects("Kit").filtered("recuperaEnvase == true")
     ) as any[];
     const kitsConEnvaseVendido = Array.from(
-      this.realm.objects("Kit").filtered("noRecuperaEnvase == true")
+      this.realm.objects("Kit").filtered("envaseVendido == true")
     ) as any[];
 
     // Extraer los idProducto (claves de producto) únicos

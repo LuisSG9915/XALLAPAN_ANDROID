@@ -1,5 +1,15 @@
 import React, { useMemo, useState, useEffect } from "react";
-import { View, Text, StyleSheet, ScrollView, TouchableOpacity, Platform, ActivityIndicator, Alert } from "react-native";
+import {
+  View,
+  Text,
+  StyleSheet,
+  ScrollView,
+  TouchableOpacity,
+  Platform,
+  ActivityIndicator,
+  Alert,
+  Modal,
+} from "react-native";
 import { Icon } from "react-native-elements";
 import DateTimePicker from "@react-native-community/datetimepicker";
 import FullSyncService from "../services/FullSyncService";
@@ -71,6 +81,7 @@ export default function CortesScreen() {
   const [showDatePicker, setShowDatePicker] = useState(false);
   const [loading, setLoading] = useState(false);
   const [printing, setPrinting] = useState(false);
+  const [previewText, setPreviewText] = useState<string | null>(null);
   const [printerConnected, setPrinterConnected] = useState(false);
   const [printerName, setPrinterName] = useState("");
   const [ruta, setRuta] = useState("");
@@ -157,14 +168,16 @@ export default function CortesScreen() {
     return () => clearInterval(timer);
   }, []);
 
-  const loadData = async (fecha: Date) => {
+  const loadData = async (fecha: Date, sucursalOverride?: number): Promise<any> => {
     setLoading(true);
     try {
       await FullSyncService.initialize();
 
       const user = AuthService.currentUser;
       const sucursal: number | undefined =
-        user?.sucursal_origen !== undefined && user?.sucursal_origen !== null
+        sucursalOverride !== undefined
+          ? sucursalOverride
+          : user?.sucursal_origen !== undefined && user?.sucursal_origen !== null
           ? (user.sucursal_origen as number)
           : user?.sucursal !== undefined && user?.sucursal !== null
           ? (user.sucursal as number)
@@ -394,14 +407,13 @@ export default function CortesScreen() {
       // console.log("[CortesScreen] 📊 INVENTARIO VENDIDO FINAL:", inventarioResult);
       setInventarioVendido(inventarioResult);
 
-      setImportesPorProducto(
-        Object.values(importesPorClave)
-          .filter((v) => v.importe > 0)
-          .map((v) => ({
-            nombreProducto: v.nombre,
-            importe: v.importe,
-          })),
-      );
+      const importesResult = Object.values(importesPorClave)
+        .filter((v) => v.importe > 0)
+        .map((v) => ({
+          nombreProducto: v.nombre,
+          importe: v.importe,
+        }));
+      setImportesPorProducto(importesResult);
 
       const formasPago = FullSyncService.getFormasPago();
       const formaPagoMap: Record<number, string> = {};
@@ -411,22 +423,20 @@ export default function CortesScreen() {
         }
       }
 
-      setTiposPago(
-        Object.entries(pagosPorTipo)
-          .map(([tipo, total]) => ({
-            descripcion: formaPagoMap[parseInt(tipo, 10)] || `Tipo ${tipo}`,
-            total,
-          }))
-          .filter((t) => t.total > 0),
-      );
+      const tiposPagoResult = Object.entries(pagosPorTipo)
+        .map(([tipo, total]) => ({
+          descripcion: formaPagoMap[parseInt(tipo, 10)] || `Tipo ${tipo}`,
+          total,
+        }))
+        .filter((t) => t.total > 0);
+      setTiposPago(tiposPagoResult);
 
       const invABordo = FullSyncService.getInventarioABordoForDate(startOfDay, endOfDay, sucursal);
-      setInventarioABordo(
-        invABordo.map((item: any) => ({
-          descripcion: (item.descripcion as string) || String(item.claveProd ?? ""),
-          saldo: item.saldo ?? 0,
-        })),
-      );
+      const invABordoResult = invABordo.map((item: any) => ({
+        descripcion: (item.descripcion as string) || String(item.claveProd ?? ""),
+        saldo: item.saldo ?? 0,
+      }));
+      setInventarioABordo(invABordoResult);
 
       const envasesData = FullSyncService.getEnvasesHistorialForDate(startOfDay, endOfDay);
 
@@ -453,13 +463,24 @@ export default function CortesScreen() {
       // console.log(envasesCombinados);
 
       // Resumen de visitas (cumplimiento de agenda + visitas no agendadas)
+      let resumenResult = resumenVisitas;
       if (sucursal != null) {
-        const resumen = await VisitaSyncService.getInstance().getResumenVisitas(fecha, sucursal);
-        setResumenVisitas(resumen);
+        resumenResult = await VisitaSyncService.getInstance().getResumenVisitas(fecha, sucursal);
+        setResumenVisitas(resumenResult);
       }
+
+      return {
+        inventarioVendido: inventarioResult,
+        inventarioABordo: invABordoResult,
+        importesPorProducto: importesResult,
+        tiposPago: tiposPagoResult,
+        resumenVisitas: resumenResult,
+        envases: envasesCombinados,
+      };
     } catch (error) {
       console.error("Error cargando datos de corte:", error);
       Alert.alert("Error", "No se pudieron cargar los datos del corte");
+      return null;
     } finally {
       setLoading(false);
     }
@@ -499,6 +520,20 @@ export default function CortesScreen() {
     } finally {
       setPrinting(false);
     }
+  };
+
+  const PREVIEW_SUCURSAL = 38;
+
+  const handlePrevisualizar = async () => {
+    const data = await loadData(fechaSeleccionada, PREVIEW_SUCURSAL);
+    if (!data) return;
+    const lines = TicketPrinter.generateCorteTicket({
+      fecha: fechaHoraActual,
+      ruta: `Sucursal ${PREVIEW_SUCURSAL}`,
+      usuario: userName,
+      ...data,
+    });
+    setPreviewText(lines.map((l: string) => l.replace(/\[[A-Z]+\]/g, "")).join("\n"));
   };
 
   const handleDateChange = (_: any, selectedDate?: Date) => {
@@ -798,6 +833,27 @@ export default function CortesScreen() {
         <Icon name="print" type="material" color="#fff" size={22} style={{ marginRight: 8 }} />
         <Text style={styles.printBtnText}>{printing ? "Imprimiendo..." : "Imprimir Corte"}</Text>
       </TouchableOpacity>
+      <TouchableOpacity
+        style={[styles.printBtn, { backgroundColor: COLORS.muted }, loading && styles.printBtnDisabled]}
+        onPress={handlePrevisualizar}
+        disabled={loading}
+        activeOpacity={0.85}
+      >
+        <Icon name="visibility" type="material" color="#fff" size={22} style={{ marginRight: 8 }} />
+        <Text style={styles.printBtnText}>Previsualizar (Sucursal {PREVIEW_SUCURSAL})</Text>
+      </TouchableOpacity>
+      <Modal visible={previewText !== null} animationType="slide" onRequestClose={() => setPreviewText(null)}>
+        <View style={{ flex: 1, backgroundColor: "#fff", padding: SPACING.m }}>
+          <ScrollView>
+            <Text style={{ fontFamily: Platform.OS === "ios" ? "Courier" : "monospace", fontSize: 12 }}>
+              {previewText}
+            </Text>
+          </ScrollView>
+          <TouchableOpacity style={styles.printBtn} onPress={() => setPreviewText(null)} activeOpacity={0.85}>
+            <Text style={styles.printBtnText}>Cerrar</Text>
+          </TouchableOpacity>
+        </View>
+      </Modal>
       <TouchableOpacity
         onPress={() => {
           const startOfDay = new Date(

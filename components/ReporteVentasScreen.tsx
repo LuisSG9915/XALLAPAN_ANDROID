@@ -126,9 +126,8 @@ export default function ReporteVentasScreen() {
     if (!esVentaDeHoy(row)) {
       return `Solo se pueden ${accion} ventas del día. No se permiten ventas de días anteriores`;
     }
-    if (esVentaLocal(row)) {
-      if (row.arrastreEnviado) return "Venta mandada al servidor, sincroniza para modificar";
-      if (accion === "cancelar") return "Solo se pueden cancelar ventas sincronizadas con el servidor";
+    if (esVentaLocal(row) && row.arrastreEnviado) {
+      return `Venta mandada al servidor, sincroniza para ${accion}`;
     }
     return null;
   };
@@ -1233,7 +1232,7 @@ export default function ReporteVentasScreen() {
 
       Alert.alert(
         "Confirmar Cancelación",
-        `¿Estás seguro de cancelar la venta #${row.no_venta}?\n\nCliente: ${
+        `¿Estás seguro de cancelar la venta ${esVentaLocal(row) ? `local ${row.idMovil}` : `#${row.no_venta}`}?\n\nCliente: ${
           row.nombre
         }\nImporte: $${row.totalImporte.toFixed(2)}\n\nEsta acción actualizará el inventario.`,
         [
@@ -1246,17 +1245,27 @@ export default function ReporteVentasScreen() {
             style: "destructive",
             onPress: async () => {
               try {
-                await VentaCancelacionService.getInstance().cancelarVenta({
-                  noVenta: row.no_venta,
-                  sucursal: row.sucursal || 1,
-                  caja: row.caja,
-                  idMovil: row.idMovil,
-                  motivoCancelacion: "Cancelación solicitada desde consulta de ventas",
-                });
+                const local = esVentaLocal(row);
+                if (local) {
+                  await VentaCancelacionService.getInstance().cancelarVentaLocal({
+                    sucursal: row.sucursal || 1,
+                    idMovil: row.idMovil,
+                  });
+                } else {
+                  await VentaCancelacionService.getInstance().cancelarVenta({
+                    noVenta: row.no_venta,
+                    sucursal: row.sucursal || 1,
+                    caja: row.caja,
+                    idMovil: row.idMovil,
+                    motivoCancelacion: "Cancelación solicitada desde consulta de ventas",
+                  });
+                }
 
                 Alert.alert(
                   "Éxito",
-                  "Venta cancelada localmente. Se enviará al servidor en la próxima sincronización.",
+                  local
+                    ? "Venta local cancelada. Se enviará al servidor en la próxima sincronización."
+                    : "Venta cancelada localmente. Se enviará al servidor en la próxima sincronización.",
                   [
                     {
                       text: "OK",
@@ -1474,15 +1483,13 @@ export default function ReporteVentasScreen() {
                       >
                         <Icon name="edit" type="material" color={modificarMuted ? COLORS.muted : COLORS.warning} size={20} />
                       </TouchableOpacity>
-                      {!isLocalView && (
-                        <TouchableOpacity
-                          onPress={() => cancelarVenta(item)}
-                          disabled={cancelarDeshabilitado}
-                          style={styles.iconBtn}
-                        >
-                          <Icon name="cancel" type="material" color={cancelarMuted ? COLORS.muted : COLORS.error} size={20} />
-                        </TouchableOpacity>
-                      )}
+                      <TouchableOpacity
+                        onPress={() => cancelarVenta(item)}
+                        disabled={cancelarDeshabilitado}
+                        style={styles.iconBtn}
+                      >
+                        <Icon name="cancel" type="material" color={cancelarMuted ? COLORS.muted : COLORS.error} size={20} />
+                      </TouchableOpacity>
                     </View>
                   </View>
                 </View>

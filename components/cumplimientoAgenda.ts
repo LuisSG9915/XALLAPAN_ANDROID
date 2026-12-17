@@ -63,8 +63,12 @@ export function integrarPedidosEnAgenda<A extends FilaAgenda, P extends FilaPedi
 
     const pedidoPendiente = Number(pedido.visitado) !== 1 && folios.length > 0;
 
+    // Pedido completado: la fila agendada ya no debe aparecer en Agendados.
+    const pedidoCompletado = Number(pedido.visitado) === 1 && folios.length > 0;
+
     resultado[indice] = {
       ...fila,
+      visitado: pedidoCompletado ? 1 : fila.visitado,
       pedidoFolios,
       fechaEntregaPedido: fila.fechaEntregaPedido ?? pedido.fechaEntregaPedido,
       nombreCliente: fila.nombreCliente ?? pedido.nombreCliente,

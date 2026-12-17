@@ -183,10 +183,19 @@ function App() {
   const [permissionStatus, setPermissionStatus] = useState<PermissionStatus | null>(null);
   const [checkingPermissions, setCheckingPermissions] = useState(true);
   const [appUpdateState, setAppUpdateState] = useState<AppUpdateState>(AppUpdateService.getState());
+  // El aviso de actualización solo aparece en Login; dentro de la app únicamente si el usuario lo abre desde el botón del header.
+  const [currentRouteName, setCurrentRouteName] = useState<string | undefined>("Login");
+  const [updateOpenedManually, setUpdateOpenedManually] = useState(false);
 
   useEffect(() => {
     return AppUpdateService.subscribe(setAppUpdateState);
   }, []);
+
+  useEffect(() => {
+    if (!appUpdateState.blocking) setUpdateOpenedManually(false);
+  }, [appUpdateState.blocking]);
+
+  const syncRouteName = () => setCurrentRouteName(navigationRef.getCurrentRoute()?.name);
 
   useEffect(() => {
     // Solicitar permisos de ubicación al inicio
@@ -432,7 +441,7 @@ function App() {
   return (
     <SafeAreaProvider>
       <StatusBar barStyle={isDarkMode ? "light-content" : "dark-content"} />
-      <NavigationContainer ref={navigationRef}>
+      <NavigationContainer ref={navigationRef} onReady={syncRouteName} onStateChange={syncRouteName}>
         <Stack.Navigator
           initialRouteName="Login"
           screenOptions={({ route }) => ({
@@ -455,7 +464,7 @@ function App() {
             options={{
               title: "Panel Principal",
               headerLeft: () => null,
-              headerRight: () => <HeaderUpdateButton />,
+              headerRight: () => <HeaderUpdateButton onOpen={() => setUpdateOpenedManually(true)} />,
             }}
           >
             {(props) => <AppContent {...props} servicesReady={servicesReady} />}
@@ -524,7 +533,11 @@ function App() {
         </Stack.Navigator>
       </NavigationContainer>
       <AppUpdateModal
-        state={appUpdateState}
+        state={
+          currentRouteName === "Login" || updateOpenedManually
+            ? appUpdateState
+            : { ...appUpdateState, blocking: false }
+        }
         onUseData={() => AppUpdateService.autorizarDatos()}
         onPostpone={() => AppUpdateService.posponerDatos()}
         onInstall={() => AppUpdateService.instalarActualizacion()}

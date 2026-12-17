@@ -127,6 +127,48 @@ class VentaCancelacionService {
     }
   }
 
+  /**
+   * Cancela una venta LOCAL que aún no se envió al servidor (noVenta == 0 y arrastreEnviado != true).
+   * Revierte el inventario y deja los renglones en cantidad 0 (igual que modificarRenglonLocal con 0).
+   * No registra VentaCancelacion: el servidor no conoce la venta, el arrastre enviará cantidades en 0.
+   */
+  async cancelarVentaLocal(params: { sucursal: number; idMovil: number }): Promise<void> {
+    await FullSyncService.initialize();
+    const realm = this.getRealm();
+    const { sucursal, idMovil } = params;
+
+    if (FullSyncService.esVentaDePedido(0, sucursal, idMovil)) {
+      throw new Error("Las ventas de pedido no se pueden cancelar");
+    }
+
+    realm.write(() => {
+      const ventas = realm
+        .objects("Venta")
+        .filtered(`noVenta == 0 AND sucursal == ${sucursal} AND (idMovil == ${idMovil} OR id == ${idMovil})`);
+
+      if (ventas.length === 0) {
+        throw new Error("No se encontró la venta local");
+      }
+      if (ventas.some((v: any) => v.arrastreEnviado === true)) {
+        throw new Error("Venta mandada al servidor, sincroniza para cancelar");
+      }
+
+      ventas.forEach((venta: any) => {
+        const cantidadVendida = venta.cantProducto || 0;
+        if (cantidadVendida > 0 && venta.claveProd) {
+          FullSyncService.aplicarDesgloseVentaEnInventario(
+            sucursal,
+            venta.claveProd,
+            -cantidadVendida,
+            `cancelación venta local ${idMovil} prod ${venta.claveProd} x${cantidadVendida}`,
+          );
+        }
+        venta.cantProducto = 0;
+        venta.importe = 0;
+      });
+    });
+  }
+
   getCancelacionesPendientes(): any[] {
     try {
       const realm = this.getRealm();

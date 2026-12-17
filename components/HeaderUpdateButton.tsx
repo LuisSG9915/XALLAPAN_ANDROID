@@ -15,7 +15,7 @@ export const hayActualizacionDisponible = (
   return update.versionCode > installedVersionCode;
 };
 
-export default function HeaderUpdateButton() {
+export default function HeaderUpdateButton({ onOpen }: { onOpen?: () => void }) {
   const [state, setState] = useState<AppUpdateState>(AppUpdateService.getState());
 
   useEffect(() => {
@@ -29,7 +29,10 @@ export default function HeaderUpdateButton() {
   return (
     <TouchableOpacity
       style={styles.button}
-      onPress={() => void AppUpdateService.abrirActualizacion()}
+      onPress={() => {
+        onOpen?.();
+        void AppUpdateService.abrirActualizacion();
+      }}
       activeOpacity={0.8}
       accessibilityRole="button"
       accessibilityLabel="Actualización"

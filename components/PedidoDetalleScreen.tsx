@@ -70,6 +70,15 @@ type PrestamoData = {
   fechaDevolucion: Date | null;
 };
 
+const formatearFechaPedido = (valor?: Date | string | null): string => {
+  if (!valor) return "—";
+  const d = valor instanceof Date ? valor : new Date(String(valor));
+  if (isNaN(d.getTime())) return "—";
+  const dd = String(d.getDate()).padStart(2, "0");
+  const mm = String(d.getMonth() + 1).padStart(2, "0");
+  return `${dd}/${mm}/${d.getFullYear()}`;
+};
+
 export default function PedidoDetalleScreen({ navigation, route }: Props) {
   const { folio, soloLectura } = route.params;
 
@@ -1498,6 +1507,8 @@ export default function PedidoDetalleScreen({ navigation, route }: Props) {
             <View style={styles.clienteInfo}>
               <Text style={styles.clienteNombre}>{clienteNombre || `Cliente #${pedido.cliente}`}</Text>
               <Text style={styles.clienteId}>Cliente #{pedido.cliente}</Text>
+              <Text style={styles.clienteId}>Pedido: {formatearFechaPedido(pedido.fecha)}</Text>
+              <Text style={styles.clienteId}>Entrega: {formatearFechaPedido(pedido.fechaEntrega)}</Text>
             </View>
           </View>
 
