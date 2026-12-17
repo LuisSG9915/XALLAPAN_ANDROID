@@ -1,4 +1,5 @@
-import React, { useMemo, useState, useEffect } from "react";
+import React, { useMemo, useState, useCallback } from "react";
+import { useFocusEffect } from "@react-navigation/native";
 import {
   View,
   Text,
@@ -55,6 +56,10 @@ type GroupedSale = {
   facturacionMovil?: boolean;
   timbrado?: "0" | "1";
   vendedor?: string;
+  // Venta cerrada desde un pedido: no se modifica ni se cancela aquí
+  idPedido?: number | null;
+  // Venta local ya enviada al servidor (aún sin folio)
+  arrastreEnviado?: boolean;
   productos: Array<{
     nombreProducto: string;
     cantProducto: number;
@@ -97,6 +102,10 @@ export default function ReporteVentasScreen() {
   const [existencias, setExistencias] = useState<Record<number, number>>({});
   const [cargandoExistencias, setCargandoExistencias] = useState(false);
 
+  // Ventas cerradas desde un pedido: no aplican modificaciones ni cancelaciones
+  const esVentaPedido = (row: GroupedSale): boolean =>
+    !!row.idPedido || FullSyncService.esVentaDePedido(row.no_venta, row.sucursal, row.idMovil);
+
   const esVentaDeHoy = (row: GroupedSale): boolean => {
     const hoy = new Date();
     const fechaVenta = new Date(row.fecha);
@@ -105,6 +114,23 @@ export default function ReporteVentasScreen() {
       fechaVenta.getMonth() === hoy.getMonth() &&
       fechaVenta.getDate() === hoy.getDate()
     );
+  };
+
+  const esVentaLocal = (row: GroupedSale): boolean => !row.no_venta || row.no_venta === 0;
+
+  // Motivo por el que no se puede modificar/cancelar la venta (null = se puede)
+  const motivoBloqueo = (row: GroupedSale, accion: "modificar" | "cancelar"): string | null => {
+    if (esVentaPedido(row)) {
+      return `Las ventas cerradas desde un pedido no se pueden ${accion === "modificar" ? "modificar" : "cancelar"}`;
+    }
+    if (!esVentaDeHoy(row)) {
+      return `Solo se pueden ${accion} ventas del día. No se permiten ventas de días anteriores`;
+    }
+    if (esVentaLocal(row)) {
+      if (row.arrastreEnviado) return "Venta mandada al servidor, sincroniza para modificar";
+      if (accion === "cancelar") return "Solo se pueden cancelar ventas sincronizadas con el servidor";
+    }
+    return null;
   };
 
   const total = useMemo(() => items.reduce((s, i) => s + i.importe, 0), [items]);
@@ -120,9 +146,13 @@ export default function ReporteVentasScreen() {
     return result;
   }, [items]);
 
-  useEffect(() => {
-    loadVentas();
-  }, []);
+  // Recargar desde Realm cada vez que la pantalla recibe el foco, para reflejar
+  // el no_venta que la sincronización incremental haya descargado mientras tanto.
+  useFocusEffect(
+    useCallback(() => {
+      loadVentas();
+    }, []),
+  );
 
   const loadVentas = async () => {
     try {
@@ -176,6 +206,10 @@ export default function ReporteVentasScreen() {
     console.log("Filtrando ventas, soloLocales:", soloLocales);
     setLoading(true);
     setIsLocalView(soloLocales);
+    // Leer Realm en cada consulta: la sincronización incremental asigna el no_venta
+    // después de vender, y la lista cargada al abrir la pantalla queda desactualizada.
+    const ventasActuales = FullSyncService.isServiceInitialized() ? FullSyncService.getVentas(500) : allVentas;
+    setAllVentas(ventasActuales);
     try {
       // Cargar formas de pago directamente para evitar problemas de timing con React state
       const formasPago = FullSyncService.getFormasPago();
@@ -186,7 +220,7 @@ export default function ReporteVentasScreen() {
       setFormasPagoMap(fpMapLocal);
       console.log("[ReporteVentas] Formas de pago en filtrarVentas:", fpMapLocal);
 
-      if (!allVentas || allVentas.length === 0) {
+      if (!ventasActuales || ventasActuales.length === 0) {
         Alert.alert("Sin datos", "No hay ventas cargadas. Intenta sincronizar primero.");
         setLoading(false);
         return;
@@ -208,19 +242,19 @@ export default function ReporteVentasScreen() {
       const fecha2Parsed = new Date(fecha2);
       fecha2Parsed.setHours(23, 59, 59, 999);
 
-      console.log("[Reporte] DEBUG - allVentas disponibles:", allVentas.length);
+      console.log("[Reporte] DEBUG - ventasActuales disponibles:", ventasActuales.length);
       console.log("[Reporte] DEBUG - Rango de fechas:", { fecha1Parsed, fecha2Parsed });
       console.log("[Reporte] DEBUG - sucursalUsuario:", sucursalUsuario);
       console.log("[Reporte] DEBUG - soloLocales:", soloLocales);
 
       // Categorizar ventas
-      const ventasLocales = allVentas.filter((v: any) => v.noVenta == 0);
-      const ventasServer = allVentas.filter((v: any) => v.noVenta > 0);
+      const ventasLocales = ventasActuales.filter((v: any) => v.noVenta == 0);
+      const ventasServer = ventasActuales.filter((v: any) => v.noVenta > 0);
       const ventasServerConIdMovil = ventasServer.filter((v: any) => v.idMovil);
       const ventasServerSinIdMovil = ventasServer.filter((v: any) => !v.idMovil);
 
       console.log("[Reporte] 📊 CATEGORIZACIÓN DE VENTAS:", {
-        totalVentas: allVentas.length,
+        totalVentas: ventasActuales.length,
         ventasLocales: ventasLocales.length,
         ventasServer: ventasServer.length,
         ventasServerConIdMovil: ventasServerConIdMovil.length,
@@ -266,10 +300,10 @@ export default function ReporteVentasScreen() {
       );
 
       // Mostrar primeras 5 ventas para debug
-      if (allVentas.length > 0) {
+      if (ventasActuales.length > 0) {
         console.log(
           "[Reporte] DEBUG - Primeras ventas:",
-          allVentas.slice(0, 5).map((v: any) => ({
+          ventasActuales.slice(0, 5).map((v: any) => ({
             id: v.id,
             noVenta: v.noVenta,
             idMovil: v.idMovil,
@@ -280,7 +314,7 @@ export default function ReporteVentasScreen() {
         );
       }
 
-      const filtered = allVentas.filter((venta) => {
+      const filtered = ventasActuales.filter((venta) => {
         if (!venta.fecha) {
           console.log("[Reporte] DEBUG - Venta sin fecha:", venta.id);
           return false;
@@ -314,7 +348,7 @@ export default function ReporteVentasScreen() {
           if (result && !venta.idMovil) {
             const noVenta = venta.noVenta;
             const sucursal = venta.sucursal;
-            const tieneVersionSincronizada = allVentas.some(
+            const tieneVersionSincronizada = ventasActuales.some(
               (v: any) => v.noVenta === noVenta && v.sucursal === sucursal && v.idMovil && v.claveProd !== 0,
             );
             if (tieneVersionSincronizada) {
@@ -431,6 +465,12 @@ export default function ReporteVentasScreen() {
         }
 
         const group = groupedMap.get(groupKey)!;
+        if (!group.idPedido && venta.idPedido > 0) {
+          group.idPedido = venta.idPedido;
+        }
+        if (venta.arrastreEnviado === true) {
+          group.arrastreEnviado = true;
+        }
         const productoImporte = venta.importe || 0;
         group.totalImporte += productoImporte;
         if ((venta.cantProducto ?? 0) > 0) {
@@ -478,7 +518,7 @@ export default function ReporteVentasScreen() {
       Alert.alert(
         "Error al consultar",
         `No se pudieron filtrar las ventas: ${errorMsg}\n\nVentas disponibles: ${
-          allVentas?.length || 0
+          ventasActuales?.length || 0
         }\nThreshold: ${LOCAL_SALE_ID_THRESHOLD}\n\nIntenta sincronizar de nuevo desde el menú principal.`,
       );
     } finally {
@@ -965,8 +1005,9 @@ export default function ReporteVentasScreen() {
   };
 
   const abrirModificarVenta = async (row: GroupedSale) => {
-    if (!row.no_venta || row.no_venta === 0) {
-      Alert.alert("Error", "Solo se pueden modificar ventas sincronizadas con el servidor");
+    const bloqueo = motivoBloqueo(row, "modificar");
+    if (bloqueo) {
+      Alert.alert("No se puede modificar", bloqueo);
       return;
     }
     const initialCants: Record<number, string> = {};
@@ -989,8 +1030,9 @@ export default function ReporteVentasScreen() {
       for (const prod of row.productos) {
         if (prod.claveProd != null) {
           try {
-            const inventario = FullSyncService.getInventarioByClaveProdSucursal(prod.claveProd, sucursal);
-            existenciasMap[prod.claveProd] = inventario?.saldo ?? 0;
+            // Unidades adicionales que se pueden vender según el desglose de inventario
+            // (Ej. 26 -> saldo de 26; 73 -> mínimo entre 26 y 18)
+            existenciasMap[prod.claveProd] = FullSyncService.calcularDisponibleParaVenta(sucursal, prod.claveProd);
           } catch (e) {
             console.error(`[ReporteVentas] Error al obtener inventario para claveProd ${prod.claveProd}:`, e);
             existenciasMap[prod.claveProd] = 0;
@@ -1027,8 +1069,11 @@ export default function ReporteVentasScreen() {
         errores.push(`${prod.nombreProducto}: Cantidad no válida`);
         continue;
       }
-      if (cantNum > existencia) {
-        errores.push(`${prod.nombreProducto}: No hay suficiente existencia (max: ${existencia})`);
+      // Solo el aumento consume inventario; bajar la cantidad siempre se permite
+      if (cantNum - prod.cantProducto > existencia) {
+        errores.push(
+          `${prod.nombreProducto}: No hay suficiente existencia (max: ${prod.cantProducto + existencia})`,
+        );
         continue;
       }
 
@@ -1058,17 +1103,31 @@ export default function ReporteVentasScreen() {
           style: "destructive",
           onPress: async () => {
             try {
+              const bloqueo = motivoBloqueo(modVentaSeleccionada, "modificar");
+              if (bloqueo) {
+                Alert.alert("No se puede modificar", bloqueo);
+                return;
+              }
               for (const cambio of cambios) {
-                await VentaModificacionService.getInstance().quitarProducto({
-                  noVenta: modVentaSeleccionada.no_venta,
-                  sucursal: modVentaSeleccionada.sucursal || 1,
-                  caja: modVentaSeleccionada.caja,
-                  idMovil: modVentaSeleccionada.idMovil,
-                  claveProd: cambio.clave,
-                  nombreProducto: cambio.nombre,
-                  cantidadNueva: cambio.cantNueva,
-                  motivoModificacion: `Cambio de cantidad a ${cambio.cantNueva} desde consulta de ventas (guardado múltiple)`,
-                });
+                if (esVentaLocal(modVentaSeleccionada)) {
+                  await VentaModificacionService.getInstance().modificarRenglonLocal({
+                    sucursal: modVentaSeleccionada.sucursal || 1,
+                    idMovil: modVentaSeleccionada.idMovil,
+                    claveProd: cambio.clave,
+                    cantidadNueva: cambio.cantNueva,
+                  });
+                } else {
+                  await VentaModificacionService.getInstance().quitarProducto({
+                    noVenta: modVentaSeleccionada.no_venta,
+                    sucursal: modVentaSeleccionada.sucursal || 1,
+                    caja: modVentaSeleccionada.caja,
+                    idMovil: modVentaSeleccionada.idMovil,
+                    claveProd: cambio.clave,
+                    nombreProducto: cambio.nombre,
+                    cantidadNueva: cambio.cantNueva,
+                    motivoModificacion: `Cambio de cantidad a ${cambio.cantNueva} desde consulta de ventas (guardado múltiple)`,
+                  });
+                }
               }
 
               setModModalVisible(false);
@@ -1106,12 +1165,18 @@ export default function ReporteVentasScreen() {
   ) => {
     try {
       // Ya NO cerramos el modal - el usuario quiere seguir editando
+      const bloqueo = motivoBloqueo(row, "modificar");
+      if (bloqueo) {
+        Alert.alert("No se puede modificar", bloqueo);
+        return;
+      }
       const esEliminar = cantidadNueva === 0;
+      const etiquetaVenta = esVentaLocal(row) ? `local ${row.idMovil}` : `#${row.no_venta}`;
       Alert.alert(
         esEliminar ? "Confirmar eliminación de renglón" : "Confirmar cambio de cantidad",
         esEliminar
-          ? `¿Quitar "${nombreProducto}" de la venta #${row.no_venta}?\n\nEl renglón quedará en cantidad 0 y se ajustará el inventario.`
-          : `¿Cambiar cantidad de "${nombreProducto}" a ${cantidadNueva} en la venta #${row.no_venta}?\n\nSe ajustará el inventario por la diferencia.`,
+          ? `¿Quitar "${nombreProducto}" de la venta ${etiquetaVenta}?\n\nEl renglón quedará en cantidad 0 y se ajustará el inventario.`
+          : `¿Cambiar cantidad de "${nombreProducto}" a ${cantidadNueva} en la venta ${etiquetaVenta}?\n\nSe ajustará el inventario por la diferencia.`,
         [
           { text: "No", style: "cancel" },
           {
@@ -1119,18 +1184,27 @@ export default function ReporteVentasScreen() {
             style: "destructive",
             onPress: async () => {
               try {
-                await VentaModificacionService.getInstance().quitarProducto({
-                  noVenta: row.no_venta,
-                  sucursal: row.sucursal || 1,
-                  caja: row.caja,
-                  idMovil: row.idMovil,
-                  claveProd,
-                  nombreProducto,
-                  cantidadNueva,
-                  motivoModificacion: esEliminar
-                    ? "Eliminación de renglón desde consulta de ventas"
-                    : `Cambio de cantidad a ${cantidadNueva} desde consulta de ventas`,
-                });
+                if (esVentaLocal(row)) {
+                  await VentaModificacionService.getInstance().modificarRenglonLocal({
+                    sucursal: row.sucursal || 1,
+                    idMovil: row.idMovil,
+                    claveProd,
+                    cantidadNueva,
+                  });
+                } else {
+                  await VentaModificacionService.getInstance().quitarProducto({
+                    noVenta: row.no_venta,
+                    sucursal: row.sucursal || 1,
+                    caja: row.caja,
+                    idMovil: row.idMovil,
+                    claveProd,
+                    nombreProducto,
+                    cantidadNueva,
+                    motivoModificacion: esEliminar
+                      ? "Eliminación de renglón desde consulta de ventas"
+                      : `Cambio de cantidad a ${cantidadNueva} desde consulta de ventas`,
+                  });
+                }
 
                 // Limpiar el input del producto modificado (o marcar como 0 si es eliminación)
                 setCantidadesEditadas((prev) => ({ ...prev, [claveProd]: esEliminar ? "0" : "" }));
@@ -1151,8 +1225,9 @@ export default function ReporteVentasScreen() {
 
   const cancelarVenta = async (row: GroupedSale) => {
     try {
-      if (!row.no_venta || row.no_venta === 0) {
-        Alert.alert("Error", "Solo se pueden cancelar ventas sincronizadas con el servidor");
+      const bloqueo = motivoBloqueo(row, "cancelar");
+      if (bloqueo) {
+        Alert.alert("No se puede cancelar", bloqueo);
         return;
       }
 
@@ -1343,6 +1418,15 @@ export default function ReporteVentasScreen() {
                 domicilioCliente = clienteRealm?.domicilio;
               }
 
+              const ventaPedido = esVentaPedido(item);
+              // Los botones siempre responden: si hay bloqueo, se muestra el motivo al tocarlos
+              const bloqueoModificar = motivoBloqueo(item, "modificar");
+              const bloqueoCancelar = motivoBloqueo(item, "cancelar");
+              const modificarDeshabilitado = item.totalImporte === 0 || item.productos.length === 0;
+              const cancelarDeshabilitado = item.totalImporte === 0;
+              const modificarMuted = modificarDeshabilitado || !!bloqueoModificar;
+              const cancelarMuted = cancelarDeshabilitado || !!bloqueoCancelar;
+
               return (
                 <View style={styles.rowItem}>
                   <View style={{ flex: 1 }}>
@@ -1356,6 +1440,11 @@ export default function ReporteVentasScreen() {
                       {new Date(item.fecha).toLocaleString("es-MX")} • {item.tipoPago}
                     </Text>
                     <Text style={styles.muted}>{item.productos.length} producto(s)</Text>
+                    {ventaPedido && (
+                      <Text style={[styles.muted, { color: COLORS.info, fontWeight: "bold" }]}>
+                        PEDIDO{item.idPedido ? ` #${item.idPedido}` : ""} • sin modificación ni cancelación
+                      </Text>
+                    )}
                   </View>
                   <View style={{ alignItems: "flex-end" }}>
                     <Text style={styles.money}>${item.totalImporte.toFixed(2)}</Text>
@@ -1378,51 +1467,21 @@ export default function ReporteVentasScreen() {
                           size={20}
                         />
                       </TouchableOpacity>
+                      <TouchableOpacity
+                        onPress={() => abrirModificarVenta(item)}
+                        disabled={modificarDeshabilitado}
+                        style={styles.iconBtn}
+                      >
+                        <Icon name="edit" type="material" color={modificarMuted ? COLORS.muted : COLORS.warning} size={20} />
+                      </TouchableOpacity>
                       {!isLocalView && (
-                        <>
-                          <TouchableOpacity
-                            onPress={() => abrirModificarVenta(item)}
-                            disabled={
-                              !item.no_venta ||
-                              item.no_venta === 0 ||
-                              item.totalImporte === 0 ||
-                              item.productos.length === 0 ||
-                              !esVentaDeHoy(item)
-                            }
-                            style={styles.iconBtn}
-                          >
-                            <Icon
-                              name="edit"
-                              type="material"
-                              color={
-                                !item.no_venta ||
-                                item.no_venta === 0 ||
-                                item.totalImporte === 0 ||
-                                item.productos.length === 0 ||
-                                !esVentaDeHoy(item)
-                                  ? COLORS.muted
-                                  : COLORS.warning
-                              }
-                              size={20}
-                            />
-                          </TouchableOpacity>
-                          <TouchableOpacity
-                            onPress={() => cancelarVenta(item)}
-                            disabled={!item.no_venta || item.no_venta === 0 || item.totalImporte === 0}
-                            style={styles.iconBtn}
-                          >
-                            <Icon
-                              name="cancel"
-                              type="material"
-                              color={
-                                !item.no_venta || item.no_venta === 0 || item.totalImporte === 0
-                                  ? COLORS.muted
-                                  : COLORS.error
-                              }
-                              size={20}
-                            />
-                          </TouchableOpacity>
-                        </>
+                        <TouchableOpacity
+                          onPress={() => cancelarVenta(item)}
+                          disabled={cancelarDeshabilitado}
+                          style={styles.iconBtn}
+                        >
+                          <Icon name="cancel" type="material" color={cancelarMuted ? COLORS.muted : COLORS.error} size={20} />
+                        </TouchableOpacity>
                       )}
                     </View>
                   </View>
@@ -1454,7 +1513,7 @@ export default function ReporteVentasScreen() {
         <View style={styles.modalBackdrop}>
           <View style={styles.modalCard}>
             <View style={styles.rowBetween}>
-              <Text style={styles.modalTitle}>Modificar Venta #{modVentaSeleccionada?.no_venta}</Text>
+              <Text style={styles.modalTitle}>Modificar Venta {modVentaSeleccionada && esVentaLocal(modVentaSeleccionada) ? `local ${modVentaSeleccionada.idMovil}` : `#${modVentaSeleccionada?.no_venta}`}</Text>
               <TouchableOpacity onPress={() => setModModalVisible(false)}>
                 <Icon name="close" type="material" color={COLORS.primary} size={24} />
               </TouchableOpacity>
@@ -1487,7 +1546,9 @@ export default function ReporteVentasScreen() {
                     const existencia = existencias[clave] ?? 0;
                     const cantValidaBase =
                       cantEdit.trim() !== "" && !isNaN(cantNum) && cantNum >= 0 && cantNum !== prod.cantProducto;
-                    const excedeExistencia = cantNum > existencia;
+                    // existencia = unidades adicionales disponibles; solo el aumento la consume
+                    const excedeExistencia = cantNum - prod.cantProducto > existencia;
+                    const maximoPermitido = prod.cantProducto + existencia;
                     const cantValida = cantValidaBase && !excedeExistencia;
                     const inputConError =
                       cantEdit.trim() !== "" &&
@@ -1505,7 +1566,9 @@ export default function ReporteVentasScreen() {
                               { color: existencia > 0 ? COLORS.success : COLORS.error },
                             ]}
                           >
-                            Existencia: {existencia} ud
+                            {Number.isFinite(existencia)
+                              ? `Existencia: ${existencia} ud (máx. ${maximoPermitido})`
+                              : "Existencia: no consume inventario"}
                           </Text>
                           <View style={styles.modCantRow}>
                             <TextInput
@@ -1551,7 +1614,7 @@ export default function ReporteVentasScreen() {
                               {isNaN(cantNum)
                                 ? "Ingresa un número válido"
                                 : excedeExistencia
-                                ? `No puedes vender más de ${existencia} unidades`
+                                ? `No puedes vender más de ${maximoPermitido} unidades`
                                 : "La cantidad debe ser diferente a la actual"}
                             </Text>
                           )}

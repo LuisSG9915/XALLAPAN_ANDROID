@@ -184,6 +184,68 @@ class AppUpdateService {
   }
 
   /**
+   * Abre la ventana de actualización desde el Panel Principal (o reanuda una descarga/instalación pendiente).
+   */
+  async abrirActualizacion(): Promise<void> {
+    if (!this.state.update) {
+      await this.verificarActualizacion(true, "notification");
+    }
+
+    const update = this.state.update;
+    if (!update) return;
+
+    if (update.versionCode <= Number(DeviceInfo.getBuildNumber())) {
+      await this.registrarVersionInstaladaSiCorresponde();
+      await this.limpiarEstadoActualizado();
+      return;
+    }
+
+    const localPath = await this.obtenerApkLocalValido(update);
+    if (localPath) {
+      await this.limpiarPosposicion();
+      this.setState({
+        phase: "ready_to_install",
+        progress: 1,
+        localPath,
+        blocking: true,
+        error: null,
+      });
+      return;
+    }
+
+    if (this.state.phase === "downloading" || this.descargaEnCurso) {
+      this.setState({ blocking: true, error: null });
+      return;
+    }
+
+    await this.limpiarPosposicion();
+
+    const network = await fetchNetwork().catch(() => null);
+    if (!this.tieneInternet(network)) {
+      this.setState({
+        phase: "error",
+        networkType: network?.type ?? null,
+        blocking: true,
+        error: "Sin conexión a internet para descargar la actualización.",
+      });
+      return;
+    }
+
+    if (this.esWifi(network)) {
+      this.setState({ blocking: true, networkType: network?.type ?? null, error: null });
+      await this.iniciarDescarga(update, false);
+      return;
+    }
+
+    this.setState({
+      phase: "awaiting_data_consent",
+      networkType: network?.type ?? null,
+      blocking: true,
+      error: null,
+    });
+  }
+
+  /**
    * Cierra la ventana (botón X / atrás) sin cancelar la descarga ni la instalación pendiente.
    * Una actualización con forzarInmediata no se puede cerrar.
    */
@@ -259,6 +321,8 @@ class AppUpdateService {
 
     const network = await fetchNetwork().catch(() => null);
     if (!this.tieneInternet(network)) {
+      const restaurada = await this.restaurarApkLocalSiExiste(network?.type ?? null);
+      if (restaurada) return restaurada;
       this.setState({ phase: "offline", networkType: network?.type ?? null, blocking: false, error: null });
       return null;
     }
@@ -308,6 +372,8 @@ class AppUpdateService {
       });
       return actualizacion;
     } catch (error) {
+      const restaurada = await this.restaurarApkLocalSiExiste(network?.type ?? null);
+      if (restaurada) return restaurada;
       this.setState({ phase: "error", networkType: network?.type ?? null, blocking: false, error: "No fue posible verificar actualizaciones." });
       console.warn("[AppUpdateService] No se pudo verificar actualización:", error);
       return null;
@@ -321,6 +387,13 @@ class AppUpdateService {
   ): Promise<void> {
     if (!update.downloadUrl) {
       this.setState({ phase: "error", error: "La actualización no tiene una descarga configurada." });
+      return;
+    }
+
+    const localPath = await this.obtenerApkLocalValido(update);
+    if (localPath) {
+      await this.limpiarPosposicion();
+      this.setState({ phase: "ready_to_install", progress: 1, localPath, error: null });
       return;
     }
 
@@ -554,6 +627,39 @@ class AppUpdateService {
     const version = Number(await AsyncStorage.getItem(DEFERRED_VERSION_KEY));
     const until = Number(await AsyncStorage.getItem(DEFERRED_UNTIL_KEY));
     return version === update.versionCode && Number.isFinite(until) && until > Date.now();
+  }
+
+  private async limpiarPosposicion(): Promise<void> {
+    await AsyncStorage.multiSet([
+      [DEFERRED_VERSION_KEY, ""],
+      [DEFERRED_UNTIL_KEY, "0"],
+    ]);
+  }
+
+  private async restaurarApkLocalSiExiste(networkType: string | null): Promise<AppUpdate | null> {
+    const pendiente = this.state.update;
+    if (!pendiente || pendiente.versionCode <= Number(DeviceInfo.getBuildNumber())) return null;
+    const localPath = await this.obtenerApkLocalValido(pendiente);
+    if (!localPath) return null;
+    this.setState({
+      phase: "ready_to_install",
+      progress: 1,
+      networkType,
+      localPath,
+      error: null,
+    });
+    return pendiente;
+  }
+
+  private async obtenerApkLocalValido(update: AppUpdate): Promise<string | null> {
+    const path = `${DocumentDirectoryPath}/${DOWNLOAD_DIRECTORY}/xallapan-${update.versionCode}.apk`;
+    try {
+      if (!(await exists(path))) return null;
+      const existing = await statFile(path);
+      return (await this.archivoValido(path, Number(existing.size), update)) ? path : null;
+    } catch {
+      return null;
+    }
   }
 
   private async archivoValido(path: string, size: number, update: AppUpdate): Promise<boolean> {

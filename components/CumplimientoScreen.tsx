@@ -19,7 +19,7 @@ import DetalleVisitasService from "../services/DetalleVisitasService";
 import Realm from "realm";
 import AuthService from "../services/AuthService";
 import FullSyncService from "../services/FullSyncService"; // Agregada importación de FullSyncService
-import PedidosService, { ESTATUS_PEDIDO, Pedido } from "../services/PedidosService";
+import PedidosService, { ESTATUS_PEDIDO, Pedido, esEstatusPedidoAbierto } from "../services/PedidosService";
 import LocationService, { LocationCoordinates, calcularDistancia } from "../services/LocationService";
 import ReubicacionService from "../services/ReubicacionService";
 import { registrarReubicacionFallida } from "../services/ReubicacionBitacora";
@@ -61,15 +61,6 @@ const esPedidoFinalizado = (estatus: number): boolean =>
     ESTATUS_PEDIDO.ENTREGADO_PARCIAL,
     ESTATUS_PEDIDO.CANCELADO,
   ].includes(Number(estatus));
-
-// Estatus "pendientes": el pedido sigue atendible y debe mostrarse en agenda
-// aunque su fechaEntrega sea de otro día. PROGRAMADO se mantiene filtrando por
-// fecha (aún no es un compromiso de entrega).
-const ESTATUS_PEDIDOS_PENDIENTES = [
-  ESTATUS_PEDIDO.CONFIRMADO,
-  ESTATUS_PEDIDO.PENDIENTE_CON_CAUSA,
-  ESTATUS_PEDIDO.PENDIENTE_SIN_CAUSA,
-];
 
 interface Visita {
   id: string;
@@ -224,7 +215,7 @@ export default function CumplimientoScreen({ navigation }: { navigation: any }) 
             !Number.isFinite(folio) ||
             folio <= 0 ||
             esPedidoFinalizado(estatus) ||
-            (!ESTATUS_PEDIDOS_PENDIENTES.includes(estatus) &&
+            (!esEstatusPedidoAbierto(estatus) &&
               !esMismaFecha(pedido.fechaEntrega, fecha)) ||
             pedidosPorFolio.has(folio)
           ) {

@@ -1196,6 +1196,7 @@ class FullSyncService {
    * Sincronización POST-VENTA.
    * Solo envía lo generado localmente al cerrar una venta:
    * movimientos de envase, bitácoras asociadas y la venta recién creada.
+   * Después descarga solo las ventas incrementales (para obtener el no_venta).
    * No descarga catálogos ni reinicia el timer de background.
    */
   async syncPostVenta(
@@ -1262,6 +1263,21 @@ class FullSyncService {
       );
       console.log("[FullSync-PostVenta] Arrastre de ventas:", ventasResult);
 
+      // 3. Descargar ventas incrementales para traer el no_venta que el servidor
+      //    acaba de asignar (el SP de arrastre inserta en detalle_ventas de forma
+      //    síncrona). Solo si se envió algo, y sin bloquear la UI.
+      if (ventasResult.success && ventasResult.sent > 0) {
+        void this.syncVentasIncremental(sucursal, idUsuario, "manual")
+          .then((r) =>
+            console.log(
+              `[FullSync-PostVenta] Ventas incrementales: leídos=${r.registrosLeidos}, actualizados=${r.registrosActualizados}`
+            )
+          )
+          .catch((error) =>
+            console.warn("[FullSync-PostVenta] Error descargando ventas incrementales:", error)
+          );
+      }
+
       void Promise.all([
         BitacoraService.enviarBitacorasPendientes(sucursal, idUsuario),
         GpsBitacoraService.enviarBitacorasPendientes(sucursal, idUsuario),
@@ -1280,6 +1296,234 @@ class FullSyncService {
         error instanceof Error ? error.message : "Error desconocido";
       console.error("[FullSync-PostVenta] Error:", errorMsg);
       return { success: false, error: errorMsg };
+    }
+  }
+
+  private ventasIncrementalInFlight: Promise<{
+    tabla: string;
+    endpoint: string;
+    registrosLeidos: number;
+    registrosGuardados: number;
+    registrosActualizados: number;
+  }> | null = null;
+
+  /**
+   * Descarga incremental de ventas (ventas/erp-movil) a partir del cursor guardado.
+   * La usan la sincronización background y el post-venta (para traer el no_venta
+   * recién asignado por el servidor). Si ya hay una descarga en curso se reutiliza,
+   * para no calcular el cursor dos veces en paralelo.
+   */
+  async syncVentasIncremental(
+    sucursal: number,
+    idUsuario?: number,
+    origen: "manual" | "background" = "background"
+  ) {
+    if (this.ventasIncrementalInFlight) return this.ventasIncrementalInFlight;
+    const promise = this.syncVentasIncrementalInternal(sucursal, idUsuario, origen);
+    this.ventasIncrementalInFlight = promise;
+    try {
+      return await promise;
+    } finally {
+      if (this.ventasIncrementalInFlight === promise) {
+        this.ventasIncrementalInFlight = null;
+      }
+    }
+  }
+
+  private async syncVentasIncrementalInternal(
+    sucursal: number,
+    idUsuario: number | undefined,
+    origen: "manual" | "background"
+  ) {
+    if (!this.realm || this.realm.isClosed) {
+      throw new Error("Realm no inicializado");
+    }
+    const nowMexico = this.getMexicoNow();
+    const tableName = "Venta";
+    let last = this.getLastSyncedAr(tableName);
+
+    if (!last) {
+      last = new Date();
+      last.setDate(last.getDate() - 1);
+    }
+
+    const fechaInicial = this.formatDateTimeForApi(last);
+    const url = `${
+      this.apiBaseUrl
+    }/api/MovilesVentas/ventas/erp-movil?fechaInicial=${encodeURIComponent(
+      fechaInicial
+    )}&sucursal=${encodeURIComponent(String(sucursal))}`;
+    const idBitacora = await BitacoraService.registrarInicioSync(
+      tableName,
+      "incremental",
+      origen,
+      idUsuario,
+      sucursal,
+      url
+    );
+
+    try {
+      console.log("[Incremental] Ventas desde", fechaInicial, url);
+
+      const response = await fetchWithTimeout(url, {
+        headers: { accept: "application/octet-stream" },
+      });
+      if (!response.ok) {
+        throw new Error(`HTTP ${response.status} Ventas`);
+      }
+
+      const ventas = await response.json();
+      console.log("[Incremental] 🔍 VENTAS RECIBIDAS DEL SERVIDOR:", {
+        total: Array.isArray(ventas) ? ventas.length : 0,
+        primerasVentas: Array.isArray(ventas)
+          ? ventas.slice(0, 3).map((v: any) => ({
+              id: v.id,
+              noVenta: v.noVenta,
+              idMovil: v.idMovil,
+              tieneIdMovil:
+                v.idMovil !== undefined && v.idMovil !== null,
+              nombreProducto: v.nombreProducto,
+              fecha: v.fecha,
+            }))
+          : [],
+      });
+      console.log(ventas, "Ventas sincronizadas");
+      const registrosLeidos = Array.isArray(ventas) ? ventas.length : 0;
+      let registrosGuardados = 0;
+      let registrosActualizados = 0;
+
+      // Encontrar el registro con el ás alto del servidor
+      let maxIdVenta = null;
+      let maxId = 0;
+      for (const venta of ventas) {
+        if (venta.id && venta.id > maxId) {
+          maxId = venta.id;
+          maxIdVenta = venta;
+        }
+      }
+
+      // Obtener el fechaLog del registro con el ID más alto
+      const syncedArValue = maxIdVenta?.fecha ?? nowMexico;
+      console.log(ventas);
+      console.log(
+        `[Incremental] ID más alto del servidor: ${maxId}, fechaLog: ${syncedArValue}`
+      );
+
+      this.realm!.write(() => {
+        for (const venta of ventas) {
+          const idMovil = venta.idMovil ?? null;
+
+          // Primero verificar si existe por ID (primary key)
+          const existingById = this.realm!.objectForPrimaryKey(
+            "Venta",
+            venta.id
+          );
+
+          if (existingById) {
+            // Actualizar registro existente por ID
+            (existingById as any).idMovil = venta.idMovil ?? null;
+            (existingById as any).noVenta = venta.noVenta;
+            (existingById as any).cantProducto = venta.cantProducto;
+            (existingById as any).precio = venta.precio;
+            (existingById as any).importe = venta.importe;
+            (existingById as any).folioFactura = venta.folioFactura;
+            (existingById as any).facturacionMovil =
+              venta.facturacionMovil;
+            if (venta.idPedido != null)
+              (existingById as any).idPedido = venta.idPedido;
+            (existingById as any).syncedAt =
+              venta.fechaLog ?? nowMexico;
+            registrosActualizados++;
+          } else {
+            // Buscar por idMovil Y claveProd exactos en registros locales (id > 1700000000)
+            const localVentas =
+              idMovil === null
+                ? []
+                : this.realm!.objects("Venta").filtered(
+                    "idMovil == $0 AND claveProd == $1 AND id > 1700000000",
+                    idMovil,
+                    venta.claveProd
+                  );
+
+            if (localVentas.length > 0) {
+              // Actualizar solo los campos específicos en cada registro encontrado
+              for (const localVenta of localVentas) {
+                (localVenta as any).idMovil = venta.idMovil ?? null;
+                (localVenta as any).noVenta = venta.noVenta;
+                (localVenta as any).cantProducto = venta.cantProducto;
+                (localVenta as any).precio = venta.precio;
+                (localVenta as any).importe = venta.importe;
+                (localVenta as any).folioFactura = venta.folioFactura;
+                (localVenta as any).facturacionMovil =
+                  venta.facturacionMovil;
+                if (venta.idPedido != null)
+                  (localVenta as any).idPedido = venta.idPedido;
+                (localVenta as any).syncedAt =
+                  venta.fechaLog ?? nowMexico;
+                registrosActualizados++;
+              }
+            } else {
+              // Crear registro porque no existe ni por ID ni por idMovil
+              this.realm!.create("Venta", {
+                id: venta.id,
+                idMovil: venta.idMovil ?? null,
+                sucursal: venta.sucursal ?? null,
+                noVenta: venta.noVenta ?? null,
+                claveProd: venta.claveProd ?? null,
+                nombreProducto: venta.nombreProducto ?? null,
+                cantProducto: venta.cantProducto ?? null,
+                precio: venta.precio ?? null,
+                importe: venta.importe ?? null,
+                cveCliente: venta.cveCliente ?? null,
+                nombreCliente: venta.nombreCliente ?? null,
+                fecha: venta.fecha ? new Date(venta.fecha) : null,
+                tipoPago: venta.tipoPago ?? null,
+                descripcionMedioPago:
+                  venta.descripcionMedioPago ?? null,
+                vendedor: venta.vendedor ?? null,
+                folioFactura: venta.folioFactura ?? false,
+                facturacionMovil: venta.facturacionMovil ?? false,
+                idPedido: venta.idPedido ?? null,
+                syncedAt: venta.fechaLog ?? nowMexico,
+                syncedAr: syncedArValue,
+              });
+              registrosGuardados++;
+            }
+          }
+        }
+
+        // Actualizar syncedAr en TODOS los registros locales con el fechaLog del ID más alto del servidor
+        const allLocalVentas = this.realm!.objects("Venta");
+        for (const localVenta of allLocalVentas) {
+          (localVenta as any).syncedAr = syncedArValue;
+        }
+      });
+
+      console.log(
+        `[Incremental] Ventas leídos=${registrosLeidos}, guardados=${registrosGuardados}, actualizados=${registrosActualizados}`
+      );
+
+      await BitacoraService.registrarFinSync(idBitacora, {
+        exitoso: true,
+        registrosLeidos,
+      });
+
+      return {
+        tabla: tableName,
+        endpoint: url,
+        registrosLeidos,
+        registrosGuardados,
+        registrosActualizados,
+      };
+    } catch (error) {
+      const errorMsg =
+        error instanceof Error ? error.message : "Error desconocido";
+      await BitacoraService.registrarFinSync(idBitacora, {
+        exitoso: false,
+        error: errorMsg,
+        errorCode: "500",
+      });
+      throw error;
     }
   }
 
@@ -2620,189 +2864,7 @@ class FullSyncService {
         // },
         {
           name: "VentasIncremental",
-          run: async () => {
-            const tableName = "Venta";
-            let last = this.getLastSyncedAr(tableName);
-
-            if (!last) {
-              last = new Date();
-              last.setDate(last.getDate() - 1);
-            }
-
-            const fechaInicial = this.formatDateTimeForApi(last);
-            const url = `${
-              this.apiBaseUrl
-            }/api/MovilesVentas/ventas/erp-movil?fechaInicial=${encodeURIComponent(
-              fechaInicial
-            )}&sucursal=${encodeURIComponent(String(sucursal))}`;
-            const idBitacora = await BitacoraService.registrarInicioSync(
-              tableName,
-              "incremental",
-              "background",
-              idUsuario,
-              sucursal,
-              url
-            );
-
-            try {
-              console.log("[Incremental] Ventas desde", fechaInicial, url);
-
-              const response = await fetchWithTimeout(url, {
-                headers: { accept: "application/octet-stream" },
-              });
-              if (!response.ok) {
-                throw new Error(`HTTP ${response.status} Ventas`);
-              }
-
-              const ventas = await response.json();
-              console.log("[Incremental] 🔍 VENTAS RECIBIDAS DEL SERVIDOR:", {
-                total: Array.isArray(ventas) ? ventas.length : 0,
-                primerasVentas: Array.isArray(ventas)
-                  ? ventas.slice(0, 3).map((v: any) => ({
-                      id: v.id,
-                      noVenta: v.noVenta,
-                      idMovil: v.idMovil,
-                      tieneIdMovil:
-                        v.idMovil !== undefined && v.idMovil !== null,
-                      nombreProducto: v.nombreProducto,
-                      fecha: v.fecha,
-                    }))
-                  : [],
-              });
-              console.log(ventas, "Ventas sincronizadas");
-              const registrosLeidos = Array.isArray(ventas) ? ventas.length : 0;
-              let registrosGuardados = 0;
-              let registrosActualizados = 0;
-
-              // Encontrar el registro con el ás alto del servidor
-              let maxIdVenta = null;
-              let maxId = 0;
-              for (const venta of ventas) {
-                if (venta.id && venta.id > maxId) {
-                  maxId = venta.id;
-                  maxIdVenta = venta;
-                }
-              }
-
-              // Obtener el fechaLog del registro con el ID más alto
-              const syncedArValue = maxIdVenta?.fecha ?? nowMexico;
-              console.log(ventas);
-              console.log(
-                `[Incremental] ID más alto del servidor: ${maxId}, fechaLog: ${syncedArValue}`
-              );
-
-              this.realm!.write(() => {
-                for (const venta of ventas) {
-                  const idMovil = venta.idMovil ?? null;
-
-                  // Primero verificar si existe por ID (primary key)
-                  const existingById = this.realm!.objectForPrimaryKey(
-                    "Venta",
-                    venta.id
-                  );
-
-                  if (existingById) {
-                    // Actualizar registro existente por ID
-                    (existingById as any).idMovil = venta.idMovil ?? null;
-                    (existingById as any).noVenta = venta.noVenta;
-                    (existingById as any).cantProducto = venta.cantProducto;
-                    (existingById as any).precio = venta.precio;
-                    (existingById as any).importe = venta.importe;
-                    (existingById as any).folioFactura = venta.folioFactura;
-                    (existingById as any).facturacionMovil =
-                      venta.facturacionMovil;
-                    (existingById as any).syncedAt =
-                      venta.fechaLog ?? nowMexico;
-                    registrosActualizados++;
-                  } else {
-                    // Buscar por idMovil Y claveProd exactos en registros locales (id > 1700000000)
-                    const localVentas =
-                      idMovil === null
-                        ? []
-                        : this.realm!.objects("Venta").filtered(
-                            "idMovil == $0 AND claveProd == $1 AND id > 1700000000",
-                            idMovil,
-                            venta.claveProd
-                          );
-
-                    if (localVentas.length > 0) {
-                      // Actualizar solo los campos específicos en cada registro encontrado
-                      for (const localVenta of localVentas) {
-                        (localVenta as any).idMovil = venta.idMovil ?? null;
-                        (localVenta as any).noVenta = venta.noVenta;
-                        (localVenta as any).cantProducto = venta.cantProducto;
-                        (localVenta as any).precio = venta.precio;
-                        (localVenta as any).importe = venta.importe;
-                        (localVenta as any).folioFactura = venta.folioFactura;
-                        (localVenta as any).facturacionMovil =
-                          venta.facturacionMovil;
-                        (localVenta as any).syncedAt =
-                          venta.fechaLog ?? nowMexico;
-                        registrosActualizados++;
-                      }
-                    } else {
-                      // Crear registro porque no existe ni por ID ni por idMovil
-                      this.realm!.create("Venta", {
-                        id: venta.id,
-                        idMovil: venta.idMovil ?? null,
-                        sucursal: venta.sucursal ?? null,
-                        noVenta: venta.noVenta ?? null,
-                        claveProd: venta.claveProd ?? null,
-                        nombreProducto: venta.nombreProducto ?? null,
-                        cantProducto: venta.cantProducto ?? null,
-                        precio: venta.precio ?? null,
-                        importe: venta.importe ?? null,
-                        cveCliente: venta.cveCliente ?? null,
-                        nombreCliente: venta.nombreCliente ?? null,
-                        fecha: venta.fecha ? new Date(venta.fecha) : null,
-                        tipoPago: venta.tipoPago ?? null,
-                        descripcionMedioPago:
-                          venta.descripcionMedioPago ?? null,
-                        vendedor: venta.vendedor ?? null,
-                        folioFactura: venta.folioFactura ?? false,
-                        facturacionMovil: venta.facturacionMovil ?? false,
-                        syncedAt: venta.fechaLog ?? nowMexico,
-                        syncedAr: syncedArValue,
-                      });
-                      registrosGuardados++;
-                    }
-                  }
-                }
-
-                // Actualizar syncedAr en TODOS los registros locales con el fechaLog del ID más alto del servidor
-                const allLocalVentas = this.realm!.objects("Venta");
-                for (const localVenta of allLocalVentas) {
-                  (localVenta as any).syncedAr = syncedArValue;
-                }
-              });
-
-              console.log(
-                `[Incremental] Ventas leídos=${registrosLeidos}, guardados=${registrosGuardados}, actualizados=${registrosActualizados}`
-              );
-
-              await BitacoraService.registrarFinSync(idBitacora, {
-                exitoso: true,
-                registrosLeidos,
-              });
-
-              return {
-                tabla: tableName,
-                endpoint: url,
-                registrosLeidos,
-                registrosGuardados,
-                registrosActualizados,
-              };
-            } catch (error) {
-              const errorMsg =
-                error instanceof Error ? error.message : "Error desconocido";
-              await BitacoraService.registrarFinSync(idBitacora, {
-                exitoso: false,
-                error: errorMsg,
-                errorCode: "500",
-              });
-              throw error;
-            }
-          },
+          run: () => this.syncVentasIncremental(sucursal, idUsuario, "background"),
         },
         {
           name: "VisitasIncrementalSucursalPibote",
@@ -4155,101 +4217,296 @@ class FullSyncService {
       "[FullSync] updateInventarioAfterSaleScreen: Starting realm.write()"
     );
     this.realm.write(() => {
-      items.forEach((item, index) => {
-        console.log(
-          `[FullSync] Processing item ${index + 1}/${items.length}:`,
-          {
-            sucursal: item.sucursal,
-            claveProd: item.claveProd,
-            cantidad: item.cantidad,
-            esKit: item.esKit,
-            idProducto: item.idProducto,
-          }
+      items.forEach((item) => {
+        const idProducto = item.idProducto ?? item.claveProd;
+        this.aplicarDesgloseVentaEnInventario(
+          item.sucursal,
+          idProducto,
+          item.cantidad,
+          `venta prod ${idProducto} x${item.cantidad}`
         );
-
-        if (item.esKit && item.idProducto) {
-          // Es un kit: descontar los insumos según la tabla Kit
-          console.log(item.idProducto, "SAAAA");
-
-          const componentes = this.realm!.objects("Kit").filtered(
-            "idProducto == $0",
-            item.idProducto
-          );
-
-          console.log(
-            `[FullSync] Kit detectado (idProducto: ${item.idProducto}), descargando ${componentes.length} insumos`
-          );
-
-          componentes.forEach((comp: any) => {
-            const idInsumo = comp.idInsumo;
-            const cantidadInsumo = comp.cantidad || 0;
-            const cantidadTotal = cantidadInsumo * item.cantidad;
-
-            if (!idInsumo || cantidadInsumo <= 0) {
-              console.warn(
-                `[FullSync] Componente de kit inválido: idInsumo=${idInsumo}, cantidad=${cantidadInsumo}`
-              );
-              return;
-            }
-
-            // Buscar el inventario del insumo por idInsumo (que es claveProd) con ID < 10000
-            const inventario = this.realm!.objects("Inventario").filtered(
-              "sucursal == $0 AND claveProd == $1 AND id < 10000",
-              item.sucursal,
-              idInsumo
-            )[0] as any;
-
-            if (inventario) {
-              const saldoAnterior = inventario.saldo || 0;
-              inventario.saldo = saldoAnterior - cantidadTotal;
-              inventario.fechaArrastre = new Date();
-              console.log(
-                `[FullSync] Insumo ${idInsumo} descargado: ${cantidadTotal} unidades (saldo: ${saldoAnterior} → ${inventario.saldo})`
-              );
-            } else {
-              console.warn(
-                `[FullSync] No se encontró inventario (ID<10000) para Insumo ${idInsumo} en Sucursal ${item.sucursal}`
-              );
-            }
-          });
-        } else {
-          // No es kit: descontar el producto directamente
-          // Buscar por claveProd y SOLO registros con ID < 10000 (sincronizados del servidor)
-          const idProductoBuscar = item.idProducto ?? item.claveProd;
-          console.log(
-            `[FullSync] Buscando inventario por claveProd: ${idProductoBuscar} (ID < 10000)`
-          );
-
-          const inventarioResults = this.realm!.objects("Inventario").filtered(
-            "sucursal == $0 AND claveProd == $1 AND id < 10000",
-            item.sucursal,
-            idProductoBuscar
-          );
-
-          console.log(
-            `[FullSync] Búsqueda inventario sucursal=${item.sucursal}, claveProd=${idProductoBuscar}, ID<10000, encontrados: ${inventarioResults.length}`
-          );
-
-          const inventario = inventarioResults[0] as any;
-
-          if (inventario) {
-            const saldoAnterior = inventario.saldo || 0;
-            inventario.saldo = saldoAnterior - item.cantidad;
-            inventario.fechaArrastre = new Date();
-            console.log(
-              `[FullSync] Inventario ID=${inventario.id} (claveProd=${inventario.claveProd}) RESTADO: ${item.cantidad} unidades (saldo: ${saldoAnterior} → ${inventario.saldo})`
-            );
-          } else {
-            console.warn(
-              `[FullSync] No se encontró inventario con claveProd=${idProductoBuscar} en Sucursal ${item.sucursal}`
-            );
-          }
-        }
       });
     });
     console.log(
       "[FullSync] updateInventarioAfterSaleScreen: realm.write() completed successfully"
     );
+  }
+
+  /**
+   * Aplica al inventario local el desglose de sp_MovilesVentasMovilErp para `cantidad`
+   * unidades vendidas de un producto. cantidad > 0 = venta / aumento en modificación;
+   * cantidad < 0 = cancelación / disminución en modificación (movimiento inverso, como el 1201).
+   * Debe llamarse dentro de un realm.write() de la misma instancia de Realm.
+   */
+  aplicarDesgloseVentaEnInventario(
+    sucursal: number,
+    idProducto: number,
+    cantidad: number,
+    origen: string
+  ): void {
+    if (!this.realm || this.realm.isClosed) {
+      console.error("[FullSync] aplicarDesgloseVentaEnInventario: Realm no disponible");
+      return;
+    }
+    if (!idProducto || !cantidad) return;
+
+    const factores = this.calcularFactoresInventarioVenta(idProducto);
+    if (!factores.length) {
+      console.log(
+        `[FullSync] Producto ${idProducto}: sin movimiento de inventario (igual que sp_MovilesVentasMovilErp)`
+      );
+      return;
+    }
+
+    factores.forEach((f) => {
+      // Mismo redondeo que el SP: ROUND(cantidad * factor, 3)
+      const delta = Math.round(f.factor * cantidad * 1000) / 1000;
+      if (!delta) return;
+      this.aplicarDeltaInventarioLocal(sucursal, f.claveProd, delta, `${origen} (${f.regla})`);
+    });
+  }
+
+  /**
+   * Indica si la venta se cerró desde un pedido (algún renglón con idPedido).
+   * Las ventas de pedido no se modifican ni se cancelan desde la consulta de ventas.
+   * Busca por noVenta + sucursal y también por idMovil (cubre la copia antes de sincronizar).
+   */
+  esVentaDePedido(noVenta?: number | null, sucursal?: number | null, idMovil?: number | null): boolean {
+    if (!this.realm || this.realm.isClosed) return false;
+    const ventas = this.realm.objects("Venta");
+    const porFolio =
+      noVenta && noVenta > 0
+        ? ventas.filtered("noVenta == $0 AND sucursal == $1 AND idPedido > 0", noVenta, sucursal ?? 0).length
+        : 0;
+    if (porFolio > 0) return true;
+    return idMovil ? ventas.filtered("idMovil == $0 AND idPedido > 0", idMovil).length > 0 : false;
+  }
+
+  /**
+   * Cuántas unidades más de un producto se pueden vender con el inventario local,
+   * según el desglose (Ej. 26 -> saldo de 26; 73 -> mínimo entre 26 y 18).
+   * Si el producto no consume inventario devuelve Infinity.
+   */
+  calcularDisponibleParaVenta(sucursal: number, idProducto: number): number {
+    if (!this.realm || this.realm.isClosed) return 0;
+
+    // Consumo neto por unidad de cada clave (solo las que salen)
+    const consumo = new Map<number, number>();
+    this.calcularFactoresInventarioVenta(idProducto).forEach((f) => {
+      consumo.set(f.claveProd, (consumo.get(f.claveProd) || 0) + f.factor);
+    });
+
+    let disponible = Infinity;
+    consumo.forEach((neto, claveProd) => {
+      if (neto >= 0) return;
+      const saldo = (
+        Array.from(
+          this.realm!
+            .objects("Inventario")
+            .filtered("sucursal == $0 AND claveProd == $1 AND id < 10000", sucursal, claveProd)
+        ) as any[]
+      ).reduce((acc, i) => acc + (Number(i.saldo) || 0), 0);
+      disponible = Math.min(disponible, Math.max(0, Math.floor(saldo / -neto)));
+    });
+    return disponible;
+  }
+
+  /**
+   * Movimiento NETO de inventario (+ entrada, - salida) por UNA unidad vendida de un producto,
+   * en la sucursal de la venta. Replica el desglose de sp_MovilesVentasMovilErp
+   * (mismas reglas que la vista vw_VentaMovilFactoresInventario):
+   *
+   *   - producto normal (no kit, inventariable)          -> sale el producto
+   *   - kit no inventariable (insumos / envase promo)    -> salen los insumos
+   *   - kit inventariable con recuperaEnvase (Ej. 26)    -> sale el kit, entra el envase (Ej. 18)
+   *   - sub-kit (padre no inventariable -> kit inv.)     -> entra el envase del sub-kit
+   *   - intercambio (recuperaEnvaseOtro, tipo 1100)      -> sale el insumo
+   *   - préstamo (controlPresamo, tipo 1200)             -> sale el insumo
+   *     (la entrada en sucursal 80 no pertenece al inventario del móvil)
+   *
+   * Los nulos de Kit llegan como false desde KitsSyncTask, equivalente a ISNULL(x, 0) del SP.
+   * IMPORTANTE: si cambian las reglas de kits en sp_MovilesVentasMovilErp, actualizar aquí.
+   * Debe llamarse con this.realm inicializado.
+   */
+  private calcularFactoresInventarioVenta(
+    idProducto: number
+  ): { claveProd: number; factor: number; regla: string }[] {
+    const realm = this.realm!;
+    const factores: { claveProd: number; factor: number; regla: string }[] = [];
+
+    const producto = realm.objectForPrimaryKey("Producto", idProducto) as any;
+    if (!producto) {
+      console.warn(
+        `[FullSync] Producto ${idProducto} no está en el catálogo local; se descuenta directo`
+      );
+      factores.push({ claveProd: idProducto, factor: -1, regla: "sin catálogo" });
+      return factores;
+    }
+
+    const esKit = producto.esKit === true;
+    const inventariable = producto.inventariable === true;
+
+    if (!esKit) {
+      // Producto normal: solo se mueve si es inventariable (el SP ignora los demás)
+      if (inventariable) {
+        factores.push({ claveProd: idProducto, factor: -1, regla: "producto" });
+      }
+      return factores;
+    }
+
+    const kits = Array.from(
+      realm.objects("Kit").filtered("idProducto == $0", idProducto)
+    ) as any[];
+    const cant = (k: any) => Number(k.cantidad) || 0;
+
+    if (!inventariable) {
+      kits.forEach((k) => {
+        if (!k.idInsumo) return;
+
+        // Insumos del kit (caso normal y caso envase promo)
+        if (
+          !k.recuperaEnvaseOtro &&
+          !k.controlPresamo &&
+          (k.envaseVendido || !k.noRecuperaEnvase)
+        ) {
+          factores.push({ claveProd: k.idInsumo, factor: -cant(k), regla: "insumo de kit" });
+        }
+
+        // Sub-kit: el insumo es un kit inventariable que recupera envase (Ej. padre -> 26 -> 18)
+        if (k.recuperaEnvase) {
+          const hijo = realm.objectForPrimaryKey("Producto", k.idInsumo) as any;
+          if (hijo?.esKit === true && hijo?.inventariable === true) {
+            realm
+              .objects("Kit")
+              .filtered("idProducto == $0 AND recuperaEnvase == true", k.idInsumo)
+              .forEach((k2: any) => {
+                if (!k2.idInsumo) return;
+                factores.push({
+                  claveProd: k2.idInsumo,
+                  factor: cant(k) * cant(k2),
+                  regla: "envase de sub-kit",
+                });
+              });
+          }
+        }
+      });
+    } else {
+      // Kit inventariable (Ej. 26): por cada renglón con recuperaEnvase
+      // entra el envase y sale el kit
+      kits.forEach((k) => {
+        if (!k.recuperaEnvase || !k.idInsumo) return;
+        factores.push({ claveProd: k.idInsumo, factor: cant(k), regla: "envase recuperado" });
+        factores.push({ claveProd: idProducto, factor: -cant(k), regla: "kit inventariable" });
+      });
+    }
+
+    // Intercambio (1100) y préstamo (1200): aplican a cualquier kit
+    kits.forEach((k) => {
+      if (!k.idInsumo) return;
+      if (k.recuperaEnvaseOtro && !k.noRecuperaEnvase) {
+        factores.push({ claveProd: k.idInsumo, factor: -cant(k), regla: "intercambio 1100" });
+      }
+      if (k.controlPresamo) {
+        factores.push({ claveProd: k.idInsumo, factor: -cant(k), regla: "préstamo 1200" });
+      }
+    });
+
+    return factores;
+  }
+
+  /**
+   * Suma `delta` al saldo local del producto (positivo = entrada, negativo = salida).
+   * Usa el registro de inventario del día (id < 10000). Si el producto tiene saldo 0 en el
+   * servidor, sp_movilesInventarioErpMovil solo manda el relleno (id >= 50000), que la
+   * pantalla de ventas no toma en cuenta: en ese caso se crea un registro del día.
+   * Todo se reemplaza en la siguiente sincronización de inventario.
+   * Debe llamarse dentro de un realm.write().
+   */
+  private aplicarDeltaInventarioLocal(
+    sucursal: number,
+    claveProd: number,
+    delta: number,
+    origen: string
+  ): void {
+    const realm = this.realm!;
+    let inventario = realm
+      .objects("Inventario")
+      .filtered("sucursal == $0 AND claveProd == $1 AND id < 10000", sucursal, claveProd)[0] as any;
+
+    if (!inventario) {
+      const relleno = realm
+        .objects("Inventario")
+        .filtered("sucursal == $0 AND claveProd == $1", sucursal, claveProd)[0] as any;
+      if (!relleno) {
+        // El producto no está en la lista de inventario del móvil (no inventariable / sin comisión)
+        console.warn(
+          `[FullSync] Sin inventario local para claveProd=${claveProd} en sucursal ${sucursal} (${origen}); se omite`
+        );
+        return;
+      }
+      const maxId = (realm.objects("Inventario").filtered("id < 10000").max("id") as number) || 0;
+      const nuevoId = maxId + 1;
+      if (nuevoId >= 10000) {
+        console.warn(
+          `[FullSync] No hay id disponible (< 10000) para claveProd=${claveProd} (${origen}); se omite`
+        );
+        return;
+      }
+      inventario = realm.create("Inventario", {
+        id: nuevoId,
+        sucursal,
+        claveProd,
+        fechaArrastre: new Date(),
+        saldo: 0,
+        descripcion: relleno.descripcion ?? null,
+        syncedAt: new Date(),
+      });
+      console.log(
+        `[FullSync] Creado registro de inventario del día id=${nuevoId} para claveProd=${claveProd}`
+      );
+    }
+
+    const saldoAnterior = inventario.saldo || 0;
+    inventario.saldo = Math.round((saldoAnterior + delta) * 1000) / 1000;
+    inventario.fechaArrastre = new Date();
+    console.log(
+      `[FullSync] Inventario claveProd=${claveProd} ${delta > 0 ? "+" : ""}${delta} (${origen}) saldo: ${saldoAnterior} → ${inventario.saldo}`
+    );
+  }
+
+  /**
+   * Refleja en el saldo local los movimientos de envase de una venta/pedido
+   * (Ej. entrada 1000 del envase recibido en intercambio). En el servidor estos
+   * movimientos entran a inventario desde tempInventarioMovil en sp_MovilesVentasMovilErp.
+   */
+  async aplicarMovimientosEnvaseEnInventario(
+    items: {
+      sucursal: number;
+      claveProd: number;
+      cantidadEntrada: number;
+      cantidadSalida: number;
+      tipoMovto: number;
+    }[]
+  ): Promise<void> {
+    if (!items.length) return;
+    if (!this.isInitialized || !this.realm || this.realm.isClosed) {
+      await this.initialize();
+    }
+    if (!this.realm || this.realm.isClosed) return;
+
+    this.realm.write(() => {
+      items.forEach((item) => {
+        const delta =
+          Math.round(((Number(item.cantidadEntrada) || 0) - (Number(item.cantidadSalida) || 0)) * 1000) / 1000;
+        if (!delta || !item.claveProd) return;
+        this.aplicarDeltaInventarioLocal(
+          item.sucursal,
+          item.claveProd,
+          delta,
+          `movimiento envase ${item.tipoMovto}`
+        );
+      });
+    });
   }
 
   /**

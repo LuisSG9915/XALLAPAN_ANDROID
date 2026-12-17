@@ -905,31 +905,30 @@ export default function PedidoDetalleScreen({ navigation, route }: Props) {
           (producto: any) => Number(producto.claveProd) === Number(currentIntercambioData.envaseRecibidoClave),
         );
         const cantidadEntrada = cantidadProductoIntercambio * cantRecEnvOtro;
-        await FullSyncService.createLocalInventarioEnvase([
-          {
-            sucursal,
-            claveProd: Number(
-              productoRecibido?.id || currentIntercambioData.envaseRecibidoId || currentIntercambioData.envaseRecibidoClave,
-            ),
-            folioMovto: 1,
-            cantidadEntrada,
-            cantidadSalida: 0,
-            costo: Number(currentIntercambioData.costo) || 0,
-            tipoMovto: 1000,
-            idMovil,
-            observacion: currentIntercambioData.observacion || "",
-          },
-        ]);
+        const movimientoEnvase = {
+          sucursal,
+          claveProd: Number(
+            productoRecibido?.id || currentIntercambioData.envaseRecibidoId || currentIntercambioData.envaseRecibidoClave,
+          ),
+          folioMovto: 1,
+          cantidadEntrada,
+          cantidadSalida: 0,
+          costo: Number(currentIntercambioData.costo) || 0,
+          tipoMovto: 1000,
+          idMovil,
+          observacion: currentIntercambioData.observacion || "",
+        };
+        await FullSyncService.createLocalInventarioEnvase([movimientoEnvase]);
+        // Reflejar en el saldo local la entrada del envase recibido, igual que el SP
+        await FullSyncService.aplicarMovimientosEnvaseEnInventario([movimientoEnvase]);
       }
     } catch (error) {
       console.warn(`[PedidoDetalle] No se pudo registrar el movimiento de intercambio del folio ${pedidoCerrado.folio}:`, error);
     }
 
-    const entregasInventario = entregas.filter(
-      (entrega) => !esProductoIntercambio(entrega.idProducto) && !esProductoPrestamo(entrega.idProducto),
-    );
+    // Desglose de sp_MovilesVentasMovilErp, incluidos intercambio (1100) y préstamo (1200)
     await FullSyncService.updateInventarioAfterSaleScreen(
-      entregasInventario.map((entrega) => ({
+      entregas.map((entrega) => ({
         sucursal,
         claveProd: entrega.idProducto,
         cantidad: entrega.cantidad,
@@ -1130,7 +1129,7 @@ export default function PedidoDetalleScreen({ navigation, route }: Props) {
     const productosConDiferencia = productos.filter((p) => {
       const cantAtencion = Number(p.cantAtencion ?? 0);
       const cantPedido = Number(p.cantPedido ?? 0);
-      return cantAtencion !== cantPedido && !p.causaDiferencia && !esProductoAgregado(p);
+      return cantAtencion < cantPedido && !p.causaDiferencia && !esProductoAgregado(p);
     });
 
     if (productosConDiferencia.length > 0) {
@@ -1143,7 +1142,7 @@ export default function PedidoDetalleScreen({ navigation, route }: Props) {
 
     const todosEntregados = productos
       .filter((p) => !esProductoAgregado(p))
-      .every((p) => Number(p.cantAtencion ?? 0) === Number(p.cantPedido ?? 0));
+      .every((p) => Number(p.cantAtencion ?? 0) >= Number(p.cantPedido ?? 0));
     const hayDiferenciasConCausa = productos.some((p) => {
       const cantAtencion = Number(p.cantAtencion ?? 0);
       const cantPedido = Number(p.cantPedido ?? 0);
@@ -1268,7 +1267,7 @@ export default function PedidoDetalleScreen({ navigation, route }: Props) {
     const totalSolicitado = productos.reduce((sum, p) => sum + p.cantPedido, 0);
     const totalEntregado = productos.reduce((sum, p) => sum + (p.cantAtencion || 0), 0);
     const conDiferencia = productos.filter(
-      (p) => !esProductoAgregado(p) && Number(p.cantAtencion ?? 0) !== Number(p.cantPedido ?? 0),
+      (p) => !esProductoAgregado(p) && Number(p.cantAtencion ?? 0) < Number(p.cantPedido ?? 0),
     ).length;
     const importeSolicitado = productos.reduce(
       (sum, p) => sum + Number(p.precioAtencion ?? p.precio ?? obtenerPrecioProducto(p.idProducto)) * Number(p.cantPedido ?? 0),
@@ -1338,7 +1337,8 @@ export default function PedidoDetalleScreen({ navigation, route }: Props) {
   const renderProducto = ({ item }: { item: Pedido }) => {
     const cantAtencion = Number(item.cantAtencion ?? 0);
     const cantPedido = Number(item.cantPedido ?? 0);
-    const tieneDiferencia = cantAtencion !== cantPedido && !esProductoAgregado(item);
+    // Solo se considera diferencia (y se pide causa) cuando se entrega MENOS de lo pedido
+    const tieneDiferencia = cantAtencion < cantPedido && !esProductoAgregado(item);
     const puedeRegistrarCausa = tieneDiferencia;
     const precioUnitario = Number(item.precioAtencion ?? item.precio ?? obtenerPrecioProducto(item.idProducto));
     const subtotal = precioUnitario * cantAtencion;

@@ -54,6 +54,10 @@ class VentaCancelacionService {
 
       const { noVenta, sucursal, caja, idMovil, motivoCancelacion, latitud, longitud } = params;
 
+      if (FullSyncService.esVentaDePedido(noVenta, sucursal, idMovil)) {
+        throw new Error("Las ventas de pedido no se pueden cancelar");
+      }
+
       realm.write(() => {
         // Filtrar solo por noVenta y sucursal, ya que idMovil puede ser null para ventas sincronizadas
         const ventas = realm
@@ -67,30 +71,24 @@ class VentaCancelacionService {
           console.warn(`[VentaCancelacion] ⚠️ No se encontraron ventas con los criterios especificados`);
         }
 
-        // PASO 1: Restaurar inventario ANTES de poner cantidades en 0
-        console.log(`[VentaCancelacion] 📦 Restaurando inventario para ${ventas.length} productos...`);
-        ventas.forEach((venta: any) => {
+        // PASO 1: Revertir el desglose de inventario (sp_MovilesVentasMovilErp) ANTES de poner cantidades en 0.
+        // Ej. 26: regresa 26 y saca el envase 18 que se había recibido.
+        // Si hay copia de la venta con y sin idMovil (antes de la sincronización), solo se usa la que tiene idMovil
+        // para no revertir dos veces.
+        const hayConIdMovil = ventas.some((v: any) => !!v.idMovil);
+        const ventasInventario = ventas.filter((v: any) => !hayConIdMovil || !!v.idMovil);
+        console.log(`[VentaCancelacion] 📦 Revirtiendo inventario para ${ventasInventario.length} renglones...`);
+        ventasInventario.forEach((venta: any) => {
           const claveProd = venta.claveProd;
           const cantidadVendida = venta.cantProducto || 0;
 
           if (cantidadVendida > 0 && claveProd) {
-            // Buscar registro de inventario para este producto y sucursal
-            const inventario = realm
-              .objects("Inventario")
-              .filtered(`claveProd == ${claveProd} AND sucursal == ${sucursal}`);
-
-            if (inventario.length > 0) {
-              const inv = inventario[0] as any;
-              const saldoAnterior = inv.saldo || 0;
-              inv.saldo = saldoAnterior + cantidadVendida;
-              console.log(
-                `[VentaCancelacion] ✅ Inventario restaurado - Producto: ${claveProd}, Cantidad devuelta: ${cantidadVendida}, Saldo anterior: ${saldoAnterior}, Saldo nuevo: ${inv.saldo}`,
-              );
-            } else {
-              console.warn(
-                `[VentaCancelacion] ⚠️ No se encontró inventario para producto ${claveProd} en sucursal ${sucursal}`,
-              );
-            }
+            FullSyncService.aplicarDesgloseVentaEnInventario(
+              sucursal,
+              claveProd,
+              -cantidadVendida,
+              `cancelación venta ${noVenta} prod ${claveProd} x${cantidadVendida}`,
+            );
           }
         });
 

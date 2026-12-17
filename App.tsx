@@ -57,6 +57,7 @@ import PedidoNotificacionService from "./services/PedidoNotificacionService";
 import AppUpdateService, { AppUpdateState } from "./services/AppUpdateService";
 import FcmService from "./services/FcmService";
 import AppUpdateModal from "./components/AppUpdateModal";
+import HeaderUpdateButton from "./components/HeaderUpdateButton";
 import { fetchWithTimeout } from "./services/fetchWithTimeout";
 import { navigationRef } from "./services/navigationRef";
 import { APP_NAME, COLORS, SPACING, SHADOWS, BORDER_RADIUS, TYPOGRAPHY } from "./theme/theme";
@@ -454,6 +455,7 @@ function App() {
             options={{
               title: "Panel Principal",
               headerLeft: () => null,
+              headerRight: () => <HeaderUpdateButton />,
             }}
           >
             {(props) => <AppContent {...props} servicesReady={servicesReady} />}

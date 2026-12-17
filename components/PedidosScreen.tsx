@@ -12,7 +12,12 @@ import {
   TextInput,
 } from "react-native";
 import { Icon } from "react-native-elements";
-import PedidosService, { Pedido, ESTATUS_PEDIDO, esEstatusFinalPedido } from "../services/PedidosService";
+import PedidosService, {
+  Pedido,
+  ESTATUS_PEDIDO,
+  esEstatusFinalPedido,
+  esEstatusPedidoAbierto,
+} from "../services/PedidosService";
 import { normalizarObservaciones } from "../services/pedidoObservaciones";
 
 type ProductoResumen = {
@@ -47,10 +52,7 @@ const esFechaDeHoy = (fechaEntrega?: Date | string | null): boolean => {
 };
 
 const debeMostrarEnRuta = (pedido: Pedido): boolean =>
-  Number(pedido.estatus) === ESTATUS_PEDIDO.CONFIRMADO ||
-  Number(pedido.estatus) === ESTATUS_PEDIDO.PENDIENTE_CON_CAUSA ||
-  Number(pedido.estatus) === ESTATUS_PEDIDO.PENDIENTE_SIN_CAUSA ||
-  esFechaDeHoy(pedido.fechaEntrega);
+  esEstatusPedidoAbierto(pedido.estatus) || esFechaDeHoy(pedido.fechaEntrega);
 
 const formatearMoneda = (valor?: number): string =>
   `$${Number(valor ?? 0).toLocaleString("es-MX", {

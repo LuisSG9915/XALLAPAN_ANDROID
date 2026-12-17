@@ -27,6 +27,32 @@ describe("TicketPrinter", () => {
     );
   });
 
+  it("devuelve true cuando la impresora confirma la impresión", async () => {
+    const impreso = await TicketPrinter.printSaleTicket({
+      clientName: "Cliente prueba",
+      paymentMethod: "EFECTIVO",
+      items: [],
+      total: 0,
+    });
+
+    expect(impreso).toBe(true);
+  });
+
+  it("devuelve false sin imprimir cuando no hay conexión con la impresora", async () => {
+    (BluetoothPrinterService.ensureConnected as jest.Mock).mockResolvedValueOnce(false);
+    (BluetoothPrinterService.printTicket as jest.Mock).mockClear();
+
+    const impreso = await TicketPrinter.printSaleTicket({
+      clientName: "Cliente prueba",
+      paymentMethod: "EFECTIVO",
+      items: [],
+      total: 0,
+    });
+
+    expect(impreso).toBe(false);
+    expect(BluetoothPrinterService.printTicket).not.toHaveBeenCalled();
+  });
+
   it("imprime el medio de pago y aplica pago0 al total", () => {
     const lines = TicketPrinter.generateSaleTicket({
       clientName: "Cliente prueba",

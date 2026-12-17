@@ -14,6 +14,10 @@ export interface PrinterStatus {
 
 const STORAGE_KEY = "@awesomeapp/selected_printer";
 
+// Tiempo máximo para conectar a la impresora. Una conexión exitosa tarda < 3 s
+// según BitacoraTiemposVentaMovil; un intento fallido sin límite tarda ~14 s.
+const CONNECT_TIMEOUT_MS = 5_000;
+
 export const normalizeCode128Data = (value?: string): string | null => {
   const barcode = value?.trim();
   if (!barcode || barcode.length > 253 || !/^[\x20-\x7E]+$/.test(barcode)) return null;
@@ -181,7 +185,22 @@ class BluetoothPrinterService {
       }
 
       console.log(`[BTPrinter] Llamando BluetoothManager.connect(${printer.address})... (t=${Date.now() - t0}ms)`);
-      await BluetoothManager.connect(printer.address);
+      // Con la impresora apagada o fuera de rango, el connect nativo tarda ~14 s en fallar.
+      // Se acota para que un intento fallido no bloquee la operación que imprime.
+      let timeoutId: ReturnType<typeof setTimeout> | undefined;
+      try {
+        await Promise.race([
+          BluetoothManager.connect(printer.address),
+          new Promise<never>((_, reject) => {
+            timeoutId = setTimeout(
+              () => reject(new Error(`Tiempo de conexión agotado (${CONNECT_TIMEOUT_MS / 1000} s)`)),
+              CONNECT_TIMEOUT_MS,
+            );
+          }),
+        ]);
+      } finally {
+        if (timeoutId) clearTimeout(timeoutId);
+      }
       console.log(`[BTPrinter] BluetoothManager.connect OK (t=${Date.now() - t0}ms)`);
       this.currentPrinter = printer;
       this.isConnected = true;

@@ -347,7 +347,10 @@ class TicketPrinter {
   /**
    * Imprime un ticket genérico
    */
-  async print(lines: TicketContent, options: TicketOptions | string = {}): Promise<void> {
+  /**
+   * Imprime el ticket. Devuelve true solo si la impresora confirmó la impresión.
+   */
+  async print(lines: TicketContent, options: TicketOptions | string = {}): Promise<boolean> {
     // Compatibilidad con versión anterior (cuando se pasaba solo el título)
     const opts: TicketOptions = typeof options === "string" ? { title: options } : options;
     const title = opts.title || "Ticket";
@@ -362,7 +365,7 @@ class TicketPrinter {
       if (connected) {
         const success = await BluetoothPrinterService.printTicket(lines, opts.barcode);
         if (success) {
-          return; // Impresión exitosa
+          return true; // Impresión exitosa
         }
         // Si falla, continuar con método alternativo
       }
@@ -391,14 +394,15 @@ class TicketPrinter {
     } catch (e: any) {
       Alert.alert("Error de Impresión", e?.message || "No fue posible imprimir el ticket");
     }
+    return false;
   }
 
   /**
-   * Imprime un ticket de venta
+   * Imprime un ticket de venta. Devuelve true si se imprimió.
    */
-  async printSaleTicket(data: SaleTicketData): Promise<void> {
+  async printSaleTicket(data: SaleTicketData): Promise<boolean> {
     const lines = this.generateSaleTicket(data);
-    await this.print(lines, { title: "Ticket de Venta", barcode: data.ticketNumber });
+    return this.print(lines, { title: "Ticket de Venta", barcode: data.ticketNumber });
   }
 
   /**

@@ -201,6 +201,8 @@ export default function SalesScreen({ route }: { route?: any }) {
   const [reubicandoCliente, setReubicandoCliente] = useState(false);
   const actualizandoCoordenadasRef = useRef(false);
   const isMountedRef = useRef(true);
+  // Cola de impresión de tickets de venta (la impresión corre después de guardar la venta)
+  const printQueueRef = useRef<Promise<void>>(Promise.resolve());
 
   useEffect(() => {
     isMountedRef.current = true;
@@ -2276,6 +2278,7 @@ export default function SalesScreen({ route }: { route?: any }) {
 
     if (updatedCart.length === 0) {
       Alert.alert("Error", "No hay productos en el carrito");
+      setProcessingVenta(false);
       return;
     }
 
@@ -2316,6 +2319,7 @@ export default function SalesScreen({ route }: { route?: any }) {
           .map((i) => `- ${i.descripcion || "Sin nombre"}: cantidad=${i.cantidad}, precio=${i.precio}`)
           .join("\n")}`,
       );
+      setProcessingVenta(false);
       return;
     }
 
@@ -2364,9 +2368,7 @@ export default function SalesScreen({ route }: { route?: any }) {
     const ventaT0 = Date.now();
     let gpsFuente = "sin_gps";
     let gpsEsperaMs = 0;
-    let impresionMs: number | null = null;
     let guardadoVentaMs: number | null = null;
-    let dobleTicketUsado = false;
 
     try {
       const sucursal = currentSucursal || 1;
@@ -2450,224 +2452,238 @@ export default function SalesScreen({ route }: { route?: any }) {
           });
       }
 
-      // Intentar imprimir ticket (no crítico si falla)
-      const tImpresion0 = Date.now();
-      let ticketImpreso = false;
-      try {
-        // Obtener datos del usuario desde Realm (tabla Usuario) para el ticket
-        // ticketFinal, permisoDomicilioTicket y dobleTicket vienen de Usuario
-        let usuarioTicketData: {
-          ticketFinal?: string;
-          permisoDomicilioTicket?: boolean;
-          dobleTicket?: boolean;
-        } = {};
+      // Impresión del ticket (no crítica). Se ejecuta DESPUÉS de guardar la venta y en
+      // segundo plano: una impresora apagada o fuera de rango ya no retiene el cierre.
+      const imprimirTicketVenta = async (): Promise<{
+        ticketImpreso: boolean;
+        impresionMs: number;
+        dobleTicketUsado: boolean;
+      }> => {
+        const tImpresion0 = Date.now();
+        let ticketImpreso = false;
+        let dobleTicketUsado = false;
         try {
-          if (currentUser?.id) {
-            const realmUser = FullSyncService.getUsuarioById(currentUser.id);
-            if (realmUser) {
-              usuarioTicketData = {
-                ticketFinal: realmUser.ticketFinal,
-                permisoDomicilioTicket: realmUser.permisoDomicilioTicket,
-                dobleTicket: realmUser.dobleTicket,
-              };
-              console.log("[Sales] Datos de usuario para ticket:", usuarioTicketData);
-            }
-          }
-        } catch (e) {
-          console.error("[Sales] Error al obtener datos de usuario de Realm:", e);
-        }
-
-        // Obtener datos de la empresa desde la tabla Cia usando idEmpresa del cliente
-        let empresaTicketData: {
-          nombreCia?: string;
-          rfc?: string;
-          domicilio?: string;
-          regimenFiscal?: string;
-          telefono?: string;
-        } = {};
-        try {
-          if (client.id) {
-            const clienteRealm = FullSyncService.getClienteFullById(client.id);
-            if (clienteRealm?.idEmpresa) {
-              const ciaRealm = FullSyncService.getCiaById(clienteRealm.idEmpresa);
-              if (ciaRealm) {
-                empresaTicketData = {
-                  nombreCia: ciaRealm.nombreCia,
-                  rfc: ciaRealm.rfc,
-                  domicilio: ciaRealm.domicilio,
-                  regimenFiscal: ciaRealm.regimenFiscal,
-                  telefono: ciaRealm.telefono,
+          // Obtener datos del usuario desde Realm (tabla Usuario) para el ticket
+          // ticketFinal, permisoDomicilioTicket y dobleTicket vienen de Usuario
+          let usuarioTicketData: {
+            ticketFinal?: string;
+            permisoDomicilioTicket?: boolean;
+            dobleTicket?: boolean;
+          } = {};
+          try {
+            if (currentUser?.id) {
+              const realmUser = FullSyncService.getUsuarioById(currentUser.id);
+              if (realmUser) {
+                usuarioTicketData = {
+                  ticketFinal: realmUser.ticketFinal,
+                  permisoDomicilioTicket: realmUser.permisoDomicilioTicket,
+                  dobleTicket: realmUser.dobleTicket,
                 };
-                console.log("[Sales] Datos de empresa obtenidos de Cia:", empresaTicketData);
+                console.log("[Sales] Datos de usuario para ticket:", usuarioTicketData);
               }
             }
+          } catch (e) {
+            console.error("[Sales] Error al obtener datos de usuario de Realm:", e);
           }
-        } catch (e) {
-          console.error("[Sales] Error al obtener datos de empresa de Realm:", e);
-        }
 
-        // Obtener domicilio del cliente si el permiso está activo
-        let clientDomicilio: string | undefined;
-        const permisoValue = usuarioTicketData.permisoDomicilioTicket as any;
-        const tienePermiso = permisoValue === true || permisoValue === 1 || permisoValue === "1";
-        console.log(
-          "[Sales] Permiso domicilio ticket raw:",
-          usuarioTicketData.permisoDomicilioTicket,
-          "evaluado:",
-          tienePermiso,
-        );
-        if (tienePermiso && client.id) {
-          const clienteRealm = FullSyncService.getClienteFullById(client.id);
-          clientDomicilio = clienteRealm?.domicilio || undefined;
-          console.log("[Sales] Domicilio del cliente para ticket:", clientDomicilio);
-        }
-
-        // Helper para obtener desglose de kits para el ticket
-        const getComboBreakdown = (
-          item: CartItem,
-        ): {
-          isCombo: boolean;
-          esInventariable?: boolean;
-          comboBreakdown?: Array<{ description: string; quantity: number; price: number; total: number }>;
-        } => {
-          if (!item.esKit) return { isCombo: false };
-
-          // Si es kit inventariable, NO mostrar desglose
-          if (item.inventariable) return { isCombo: false, esInventariable: true };
-
-          const kitsDelProducto = FullSyncService.getKitsByProducto(item.id);
-          if (kitsDelProducto.length === 0) return { isCombo: false };
-
-          // Obtener precios desde FullSyncService
-          const listaPrecios = client.listaPrecio ?? 0;
-          const preciosPromo = FullSyncService.getPreciosPromoByCliente(client.id);
-          const preciosCliente = FullSyncService.getPreciosByListaPrecio(listaPrecios);
-          const preciosDefault = FullSyncService.getPreciosByListaPrecio(13);
-
-          // Mapa de precios para calcular precios de insumos
-          const preciosPromoMap = new Map<number, number>();
-          const preciosMap = new Map<number, number>();
-          const preciosDefaultMap = new Map<number, number>();
-
-          preciosPromo.forEach((p: any) => {
-            const clave = parseInt(p.claveProd || "0", 10);
-            if (!Number.isNaN(clave)) preciosPromoMap.set(clave, p.precio || 0);
-          });
-          preciosCliente.forEach((p: any) => {
-            const clave = parseInt(p.claveProd || "0", 10);
-            if (!Number.isNaN(clave)) preciosMap.set(clave, p.precio || 0);
-          });
-          preciosDefault.forEach((p: any) => {
-            const clave = parseInt(p.claveProd || "0", 10);
-            if (!Number.isNaN(clave)) preciosDefaultMap.set(clave, p.precio || 0);
-          });
-
-          const productosPorId = new Map<number, any>();
-          const productosPorClave = new Map<number, any>();
-          productosBase.forEach((p: any) => {
-            productosPorId.set(p.id, p);
-            const clave = p?.claveProd !== undefined && p?.claveProd !== null ? parseInt(p.claveProd, 10) : NaN;
-            if (!Number.isNaN(clave)) productosPorClave.set(clave, p);
-          });
-
-          const breakdown = kitsDelProducto.map((kit: any) => {
-            // kit.idInsumo puede ser id de producto o clave_prod según los datos: resolver por ambas.
-            const insumoProducto = productosPorId.get(kit.idInsumo) ?? productosPorClave.get(kit.idInsumo);
-            const clavesInsumo: number[] = [];
-            const addClaveInsumo = (valor: any) => {
-              const n = typeof valor === "number" ? valor : parseInt(valor ?? "", 10);
-              if (!Number.isNaN(n) && !clavesInsumo.includes(n)) clavesInsumo.push(n);
-            };
-            addClaveInsumo(kit.idInsumo);
-            addClaveInsumo(insumoProducto?.id);
-            addClaveInsumo(insumoProducto?.claveProd);
-            const buscarPrecioInsumo = (map: Map<number, number>): number | undefined => {
-              for (const key of clavesInsumo) {
-                if (map.has(key)) return map.get(key);
+          // Obtener datos de la empresa desde la tabla Cia usando idEmpresa del cliente
+          let empresaTicketData: {
+            nombreCia?: string;
+            rfc?: string;
+            domicilio?: string;
+            regimenFiscal?: string;
+            telefono?: string;
+          } = {};
+          try {
+            if (client.id) {
+              const clienteRealm = FullSyncService.getClienteFullById(client.id);
+              if (clienteRealm?.idEmpresa) {
+                const ciaRealm = FullSyncService.getCiaById(clienteRealm.idEmpresa);
+                if (ciaRealm) {
+                  empresaTicketData = {
+                    nombreCia: ciaRealm.nombreCia,
+                    rfc: ciaRealm.rfc,
+                    domicilio: ciaRealm.domicilio,
+                    regimenFiscal: ciaRealm.regimenFiscal,
+                    telefono: ciaRealm.telefono,
+                  };
+                  console.log("[Sales] Datos de empresa obtenidos de Cia:", empresaTicketData);
+                }
               }
-              return undefined;
-            };
+            }
+          } catch (e) {
+            console.error("[Sales] Error al obtener datos de empresa de Realm:", e);
+          }
 
-            let precioInsumo: number;
-            // Si el insumo tiene precioCatalogo=true: buscar en listas (promo -> cliente -> default)
-            // Si NO tiene precioCatalogo: usar precio fijo del catálogo de kits
-            if (insumoProducto?.precioCatalogo === true) {
-              const precioPromo = buscarPrecioInsumo(preciosPromoMap);
-              const precioCliente = buscarPrecioInsumo(preciosMap);
-              const precioDefault = buscarPrecioInsumo(preciosDefaultMap);
-              if (precioPromo !== undefined) {
-                precioInsumo = precioPromo;
-              } else if (precioCliente !== undefined) {
-                precioInsumo = precioCliente;
-              } else if (precioDefault !== undefined) {
-                precioInsumo = precioDefault;
+          // Obtener domicilio del cliente si el permiso está activo
+          let clientDomicilio: string | undefined;
+          const permisoValue = usuarioTicketData.permisoDomicilioTicket as any;
+          const tienePermiso = permisoValue === true || permisoValue === 1 || permisoValue === "1";
+          console.log(
+            "[Sales] Permiso domicilio ticket raw:",
+            usuarioTicketData.permisoDomicilioTicket,
+            "evaluado:",
+            tienePermiso,
+          );
+          if (tienePermiso && client.id) {
+            const clienteRealm = FullSyncService.getClienteFullById(client.id);
+            clientDomicilio = clienteRealm?.domicilio || undefined;
+            console.log("[Sales] Domicilio del cliente para ticket:", clientDomicilio);
+          }
+
+          // Helper para obtener desglose de kits para el ticket
+          const getComboBreakdown = (
+            item: CartItem,
+          ): {
+            isCombo: boolean;
+            esInventariable?: boolean;
+            comboBreakdown?: Array<{ description: string; quantity: number; price: number; total: number }>;
+          } => {
+            if (!item.esKit) return { isCombo: false };
+
+            // Si es kit inventariable, NO mostrar desglose
+            if (item.inventariable) return { isCombo: false, esInventariable: true };
+
+            const kitsDelProducto = FullSyncService.getKitsByProducto(item.id);
+            if (kitsDelProducto.length === 0) return { isCombo: false };
+
+            // Obtener precios desde FullSyncService
+            const listaPrecios = client.listaPrecio ?? 0;
+            const preciosPromo = FullSyncService.getPreciosPromoByCliente(client.id);
+            const preciosCliente = FullSyncService.getPreciosByListaPrecio(listaPrecios);
+            const preciosDefault = FullSyncService.getPreciosByListaPrecio(13);
+
+            // Mapa de precios para calcular precios de insumos
+            const preciosPromoMap = new Map<number, number>();
+            const preciosMap = new Map<number, number>();
+            const preciosDefaultMap = new Map<number, number>();
+
+            preciosPromo.forEach((p: any) => {
+              const clave = parseInt(p.claveProd || "0", 10);
+              if (!Number.isNaN(clave)) preciosPromoMap.set(clave, p.precio || 0);
+            });
+            preciosCliente.forEach((p: any) => {
+              const clave = parseInt(p.claveProd || "0", 10);
+              if (!Number.isNaN(clave)) preciosMap.set(clave, p.precio || 0);
+            });
+            preciosDefault.forEach((p: any) => {
+              const clave = parseInt(p.claveProd || "0", 10);
+              if (!Number.isNaN(clave)) preciosDefaultMap.set(clave, p.precio || 0);
+            });
+
+            const productosPorId = new Map<number, any>();
+            const productosPorClave = new Map<number, any>();
+            productosBase.forEach((p: any) => {
+              productosPorId.set(p.id, p);
+              const clave = p?.claveProd !== undefined && p?.claveProd !== null ? parseInt(p.claveProd, 10) : NaN;
+              if (!Number.isNaN(clave)) productosPorClave.set(clave, p);
+            });
+
+            const breakdown = kitsDelProducto.map((kit: any) => {
+              // kit.idInsumo puede ser id de producto o clave_prod según los datos: resolver por ambas.
+              const insumoProducto = productosPorId.get(kit.idInsumo) ?? productosPorClave.get(kit.idInsumo);
+              const clavesInsumo: number[] = [];
+              const addClaveInsumo = (valor: any) => {
+                const n = typeof valor === "number" ? valor : parseInt(valor ?? "", 10);
+                if (!Number.isNaN(n) && !clavesInsumo.includes(n)) clavesInsumo.push(n);
+              };
+              addClaveInsumo(kit.idInsumo);
+              addClaveInsumo(insumoProducto?.id);
+              addClaveInsumo(insumoProducto?.claveProd);
+              const buscarPrecioInsumo = (map: Map<number, number>): number | undefined => {
+                for (const key of clavesInsumo) {
+                  if (map.has(key)) return map.get(key);
+                }
+                return undefined;
+              };
+
+              let precioInsumo: number;
+              // Si el insumo tiene precioCatalogo=true: buscar en listas (promo -> cliente -> default)
+              // Si NO tiene precioCatalogo: usar precio fijo del catálogo de kits
+              if (insumoProducto?.precioCatalogo === true) {
+                const precioPromo = buscarPrecioInsumo(preciosPromoMap);
+                const precioCliente = buscarPrecioInsumo(preciosMap);
+                const precioDefault = buscarPrecioInsumo(preciosDefaultMap);
+                if (precioPromo !== undefined) {
+                  precioInsumo = precioPromo;
+                } else if (precioCliente !== undefined) {
+                  precioInsumo = precioCliente;
+                } else if (precioDefault !== undefined) {
+                  precioInsumo = precioDefault;
+                } else {
+                  precioInsumo = kit.precio || 0;
+                }
               } else {
+                // Usar precio fijo del catálogo de kits
                 precioInsumo = kit.precio || 0;
               }
+
+              return {
+                description: insumoProducto?.descripcion || `Insumo ${kit.idInsumo}`,
+                quantity: kit.cantidad || 1,
+                price: precioInsumo,
+                total: precioInsumo * (kit.cantidad || 1),
+              };
+            });
+
+            return { isCombo: true, esInventariable: false, comboBreakdown: breakdown };
+          };
+
+          const ticketData = {
+            clientName: client.nombre,
+            clientDomicilio,
+            paymentMethod: descripcionMedioPago,
+            items: validCart.map((item) => {
+              const comboInfo = getComboBreakdown(item);
+              return {
+                description: item.descripcion,
+                quantity: item.cantidad,
+                price: item.precio,
+                total: item.precio * item.cantidad,
+                esInventariable: item.inventariable,
+                ...comboInfo,
+              };
+            }),
+            total: esPago0 ? 0 : updatedTotal,
+            businessName: empresaTicketData.nombreCia || APP_NAME,
+            date: now,
+            ticketNumber: String(saleIdMovil),
+            sellerName: vendedor,
+            branch: currentUser?.dSucursal || sucursal,
+            taxId: empresaTicketData.rfc,
+            domicilio: empresaTicketData.domicilio,
+            regimenFiscal: empresaTicketData.regimenFiscal,
+            phone: empresaTicketData.telefono,
+            ticketFinal: usuarioTicketData.ticketFinal,
+          };
+
+          const dobleTicketValue = usuarioTicketData.dobleTicket as any;
+          const esDobleTicket = dobleTicketValue === true || dobleTicketValue === 1 || dobleTicketValue === "1";
+          dobleTicketUsado = esDobleTicket;
+          console.log("[Sales] dobleTicket raw:", usuarioTicketData.dobleTicket, "evaluado:", esDobleTicket);
+
+          ticketImpreso = await TicketPrinter.printSaleTicket(ticketData);
+          if (esDobleTicket) {
+            if (ticketImpreso) {
+              console.log("[Sales] Imprimiendo segundo ticket (dobleTicket activo)");
+              ticketImpreso = await TicketPrinter.printSaleTicket(ticketData);
             } else {
-              // Usar precio fijo del catálogo de kits
-              precioInsumo = kit.precio || 0;
+              // No repetir el intento de reconexión para el segundo ticket
+              console.warn("[Sales] El primer ticket no se imprimió; se omite el segundo");
             }
-
-            return {
-              description: insumoProducto?.descripcion || `Insumo ${kit.idInsumo}`,
-              quantity: kit.cantidad || 1,
-              price: precioInsumo,
-              total: precioInsumo * (kit.cantidad || 1),
-            };
-          });
-
-          return { isCombo: true, esInventariable: false, comboBreakdown: breakdown };
-        };
-
-        const ticketData = {
-          clientName: client.nombre,
-          clientDomicilio,
-          paymentMethod: descripcionMedioPago,
-          items: validCart.map((item) => {
-            const comboInfo = getComboBreakdown(item);
-            return {
-              description: item.descripcion,
-              quantity: item.cantidad,
-              price: item.precio,
-              total: item.precio * item.cantidad,
-              esInventariable: item.inventariable,
-              ...comboInfo,
-            };
-          }),
-          total: esPago0 ? 0 : updatedTotal,
-          businessName: empresaTicketData.nombreCia || APP_NAME,
-          date: now,
-          ticketNumber: String(saleIdMovil),
-          sellerName: vendedor,
-          branch: currentUser?.dSucursal || sucursal,
-          taxId: empresaTicketData.rfc,
-          domicilio: empresaTicketData.domicilio,
-          regimenFiscal: empresaTicketData.regimenFiscal,
-          phone: empresaTicketData.telefono,
-          ticketFinal: usuarioTicketData.ticketFinal,
-        };
-
-        const dobleTicketValue = usuarioTicketData.dobleTicket as any;
-        const esDobleTicket = dobleTicketValue === true || dobleTicketValue === 1 || dobleTicketValue === "1";
-        dobleTicketUsado = esDobleTicket;
-        console.log("[Sales] dobleTicket raw:", usuarioTicketData.dobleTicket, "evaluado:", esDobleTicket);
-
-        if (esDobleTicket) {
-          console.log("[Sales] Imprimiendo dos tickets (dobleTicket activo)");
-          await TicketPrinter.printSaleTicket(ticketData);
-          await TicketPrinter.printSaleTicket(ticketData);
-        } else {
-          await TicketPrinter.printSaleTicket(ticketData);
+          }
+          if (ticketImpreso) {
+            console.log("[Sales] ✅ Ticket(s) impreso(s) correctamente");
+          } else {
+            console.warn("[Sales] ⚠️ El ticket no se imprimió (impresora no disponible)");
+          }
+        } catch (printError) {
+          console.error("[Sales] ⚠️ Error al imprimir ticket (no crítico):", printError);
         }
-        ticketImpreso = true;
-        console.log("[Sales] ✅ Ticket(s) impreso(s) correctamente");
-      } catch (printError) {
-        console.error("[Sales] ⚠️ Error al imprimir ticket (no crítico):", printError);
-        // Continuar con la venta aunque falle la impresión
-      }
-      impresionMs = Date.now() - tImpresion0;
-      console.log(`[Sales] ⏱️ Bloque de impresión tomó ${impresionMs}ms`);
+        const impresionMs = Date.now() - tImpresion0;
+        console.log(`[Sales] ⏱️ Bloque de impresión tomó ${impresionMs}ms`);
+        return { ticketImpreso, impresionMs, dobleTicketUsado };
+      };
 
       // Si el GPS quedó corriendo en paralelo con la impresión, esperarlo solo un
       // presupuesto residual acotado: la venta nunca se detiene 6-10 s por el GPS.
@@ -2840,17 +2856,16 @@ export default function SalesScreen({ route }: { route?: any }) {
           console.log("[Sales] 📦 Guardando InventarioEnvase:", envaseItems.length, "registros");
           await FullSyncService.createLocalInventarioEnvase(envaseItems);
           console.log("[Sales] ✅ InventarioEnvase guardado exitosamente");
+          // Reflejar en el saldo local (Ej. entrada 1000 del envase recibido), igual que el SP
+          await FullSyncService.aplicarMovimientosEnvaseEnInventario(envaseItems);
         }
       } catch (envaseError) {
         console.error("[Sales] ⚠️ Error al guardar InventarioEnvase (no crítico):", envaseError);
       }
 
-      // Actualizar inventario restando las cantidades vendidas (operación crítica)
+      // Actualizar inventario con el desglose de sp_MovilesVentasMovilErp (operación crítica).
+      // Incluye intercambio (1100) y préstamo (1200): el SP también les da salida al insumo.
       const inventarioUpdateItems = validCart
-        .filter((item) => {
-          const claveProdNum = parseInt(item.claveProd || "0", 10);
-          return !esProductoIntercambio(item.id) && !esProductoPrestamo(item.id);
-        })
         .map((item) => ({
           sucursal,
           claveProd: parseInt(item.claveProd || "0", 10), // Código del producto para buscar en inventario
@@ -2914,46 +2929,51 @@ export default function SalesScreen({ route }: { route?: any }) {
         // No interrumpir el flujo de venta si hay error al marcar visita
       }
 
-      // Bitácora de tiempos del cierre (no crítico): mide GPS, impresión,
-      // guardado y post-venta para detectar cuellos de botella en el servidor.
+      // Tiempos del cierre (la impresión ya no forma parte del cierre: corre después).
       const postVentaMs = Date.now() - tPostVenta0;
       const totalMs = Date.now() - ventaT0;
       console.log(
         `[Sales] ⏱️ Cierre de venta en ${totalMs}ms ` +
-          `(gps: ${gpsEsperaMs}ms[${gpsFuente}], impresión: ${impresionMs}ms, ` +
-          `guardado: ${guardadoVentaMs}ms, post-venta: ${postVentaMs}ms)`,
+          `(gps: ${gpsEsperaMs}ms[${gpsFuente}], guardado: ${guardadoVentaMs}ms, post-venta: ${postVentaMs}ms)`,
       );
-      GpsBitacoraService.registrarTiemposVenta({
-        idCliente: client.id,
-        idMovil: saleIdMovil,
-        gpsFuente,
-        gpsMs: gpsEsperaMs,
-        impresionMs,
-        guardadoVentaMs,
-        postVentaMs,
-        totalMs,
-        items: validCart.length,
-        dobleTicket: dobleTicketUsado,
-        ticketImpreso,
-      }).catch((err) => console.warn("[Sales] No se pudo registrar bitácora de tiempos:", err));
 
-      // Actualizar estado de impresora
-      const status = BluetoothPrinterService.getStatus();
-      setPrinterConnected(status.connected);
+      Alert.alert(
+        "✅ Venta Procesada",
+        `Cliente: ${client.nombre}\nTotal: $${updatedTotal.toFixed(2)}\nPago: ${descripcionMedioPago}`,
+      );
 
-      if (status.connected) {
-        Alert.alert(
-          "🖨️ Venta Procesada",
-          `Cliente: ${client.nombre}\nTotal: $${updatedTotal.toFixed(
-            2,
-          )}\nPago: ${descripcionMedioPago}\n\nTicket enviado a: ${status.printer?.name}`,
-        );
-      } else {
-        Alert.alert(
-          "✅ Venta Procesada",
-          `Cliente: ${client.nombre}\nTotal: $${updatedTotal.toFixed(2)}\nPago: ${descripcionMedioPago}`,
-        );
-      }
+      // Imprimir en segundo plano, en cola para que dos ventas seguidas no
+      // intercalen sus tickets. Al terminar se registra la bitácora de tiempos
+      // con la duración y el resultado REAL de la impresión.
+      printQueueRef.current = printQueueRef.current
+        .catch(() => undefined)
+        .then(async () => {
+          const impresion = await imprimirTicketVenta();
+          if (isMountedRef.current) {
+            setPrinterConnected(BluetoothPrinterService.getStatus().connected);
+          }
+          if (!impresion.ticketImpreso) {
+            Alert.alert(
+              "Ticket no impreso",
+              `La venta de ${client.nombre} se guardó correctamente, pero no se pudo imprimir el ticket.\n\n` +
+                "Puedes reimprimirlo desde el Reporte de Ventas.",
+            );
+          }
+          GpsBitacoraService.registrarTiemposVenta({
+            idCliente: client.id,
+            idMovil: saleIdMovil,
+            gpsFuente,
+            gpsMs: gpsEsperaMs,
+            impresionMs: impresion.impresionMs,
+            guardadoVentaMs,
+            postVentaMs,
+            totalMs,
+            items: validCart.length,
+            dobleTicket: impresion.dobleTicketUsado,
+            ticketImpreso: impresion.ticketImpreso,
+          }).catch((err) => console.warn("[Sales] No se pudo registrar bitácora de tiempos:", err));
+        })
+        .catch((err) => console.error("[Sales] ⚠️ Error en impresión en segundo plano:", err));
 
       // Finalizar visita si existe con tipoVisita=1 (Venta)
       if (currentDetalleVisitaId) {
@@ -2978,7 +2998,6 @@ export default function SalesScreen({ route }: { route?: any }) {
       console.log("[Sales] ✅ Venta procesada completamente", {
         ventasCreadas,
         inventarioActualizado,
-        ticketImpreso,
       });
 
       // Disparar sincronización post-venta (solo envía arrastre de venta, envases y bitácoras).

@@ -66,6 +66,7 @@ import AppUpdateService from "../services/AppUpdateService";
 const mockNetInfoFetch = jest.requireMock("@react-native-community/netinfo").fetch as jest.Mock;
 const mockFetchWithTimeout = jest.requireMock("../services/fetchWithTimeout").fetchWithTimeout as jest.Mock;
 const mockDownloadFile = jest.requireMock("react-native-fs").downloadFile as jest.Mock;
+const mockExists = jest.requireMock("react-native-fs").exists as jest.Mock;
 const mockDisplayNotification = jest.requireMock("@notifee/react-native").default.displayNotification as jest.Mock;
 
 const createResponse = (body: unknown, status = 200) => ({
@@ -109,6 +110,7 @@ describe("AppUpdateService", () => {
   beforeEach(async () => {
     mockStorage.clear();
     jest.clearAllMocks();
+    mockExists.mockResolvedValue(false);
     mockNetInfoFetch.mockResolvedValue({
       type: "wifi",
       isConnected: true,
@@ -286,6 +288,78 @@ describe("AppUpdateService", () => {
     expect(AppUpdateService.getState()).toMatchObject({
       phase: "offline",
       blocking: false,
+    });
+  });
+
+  it("abrirActualizacion reabre el modal listo para instalar si el APK ya está descargado", async () => {
+    respondWith({ ...manifest, obligatoria: false });
+    await AppUpdateService.verificarActualizacion(true, "login");
+    await flushPromises();
+    expect(AppUpdateService.getState()).toMatchObject({ phase: "ready_to_install", blocking: false });
+
+    mockExists.mockResolvedValue(true);
+    await AppUpdateService.abrirActualizacion();
+
+    expect(AppUpdateService.getState()).toMatchObject({
+      phase: "ready_to_install",
+      blocking: true,
+      localPath: expect.stringContaining("xallapan-4.apk"),
+    });
+  });
+
+  it("si el usuario regresa del instalador sin instalar, recupera ready_to_install aunque esté en datos o sin red", async () => {
+    await AppUpdateService.verificarActualizacion(true, "login");
+    await flushPromises();
+    await AppUpdateService.instalarActualizacion();
+    expect(AppUpdateService.getState().phase).toBe("installing");
+
+    mockExists.mockResolvedValue(true);
+    mockNetInfoFetch.mockResolvedValue({
+      type: "cellular",
+      isConnected: true,
+      isInternetReachable: true,
+    });
+    await AppUpdateService.verificarActualizacion(false, "foreground");
+    await flushPromises();
+
+    expect(AppUpdateService.getState()).toMatchObject({
+      phase: "ready_to_install",
+      blocking: true,
+      localPath: expect.stringContaining("xallapan-4.apk"),
+    });
+
+    await AppUpdateService.instalarActualizacion();
+    mockNetInfoFetch.mockResolvedValue({
+      type: "none",
+      isConnected: false,
+      isInternetReachable: false,
+    });
+    await AppUpdateService.verificarActualizacion(false, "foreground");
+
+    expect(AppUpdateService.getState()).toMatchObject({
+      phase: "ready_to_install",
+      blocking: true,
+      localPath: expect.stringContaining("xallapan-4.apk"),
+    });
+  });
+
+  it("abrirActualizacion solicita permiso de datos si el APK no se ha descargado en red celular", async () => {
+    mockNetInfoFetch.mockResolvedValue({
+      type: "cellular",
+      isConnected: true,
+      isInternetReachable: true,
+    });
+    await AppUpdateService.verificarActualizacion(true, "login");
+    await flushPromises();
+    await AppUpdateService.posponerDatos();
+    expect(AppUpdateService.getState()).toMatchObject({ phase: "deferred", blocking: false });
+
+    await AppUpdateService.abrirActualizacion();
+
+    expect(AppUpdateService.getState()).toMatchObject({
+      phase: "awaiting_data_consent",
+      blocking: true,
+      networkType: "cellular",
     });
   });
 });

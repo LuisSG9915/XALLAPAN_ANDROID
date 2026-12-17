@@ -161,6 +161,22 @@ export const PRODUCTO_AGREGADO_OBSERVACION = "-producto agregado";
 export const esEstatusFinalPedido = (estatus: number): boolean =>
   ESTADOS_NO_MODIFICABLES.includes(Number(estatus));
 
+// Estatus abiertos: el pedido sigue atendible aunque su fechaEntrega sea de un
+// día anterior (rezagado). Debe coincidir con el filtro de sp_MovilesPedidos /
+// sp_MovilesPedidosFull (estatus IN (3, 4, 5, 7, 8, 10)); PROGRAMADO solo se
+// muestra el día de su fecha de entrega.
+export const ESTATUS_PEDIDOS_ABIERTOS = [
+  ESTATUS_PEDIDO.CONFIRMADO,
+  ESTATUS_PEDIDO.NOTIFICADO,
+  ESTATUS_PEDIDO.EN_ATENCION,
+  ESTATUS_PEDIDO.PENDIENTE_CON_CAUSA,
+  ESTATUS_PEDIDO.PENDIENTE_SIN_CAUSA,
+  ESTATUS_PEDIDO.EN_CAPTURA,
+];
+
+export const esEstatusPedidoAbierto = (estatus: number): boolean =>
+  ESTATUS_PEDIDOS_ABIERTOS.includes(Number(estatus));
+
 export const esProductoAgregado = (pedido: Pick<Pedido, "observaciones">): boolean =>
   String(pedido.observaciones ?? "").toLowerCase().includes(PRODUCTO_AGREGADO_OBSERVACION);
 

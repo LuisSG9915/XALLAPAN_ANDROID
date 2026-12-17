@@ -84,6 +84,7 @@ export class VentasSyncTask extends SyncTask {
             (existingById as any).importe = venta.importe;
             (existingById as any).folioFactura = venta.folioFactura;
             (existingById as any).facturacionMovil = venta.facturacionMovil;
+            if (venta.idPedido != null) (existingById as any).idPedido = venta.idPedido;
             (existingById as any).syncedAt = venta.fechaLog ? new Date(venta.fechaLog) : nowMexico;
             registrosActualizados++;
           } else {
@@ -105,6 +106,7 @@ export class VentasSyncTask extends SyncTask {
                 (localVenta as any).importe = venta.importe;
                 (localVenta as any).folioFactura = venta.folioFactura;
                 (localVenta as any).facturacionMovil = venta.facturacionMovil;
+                if (venta.idPedido != null) (localVenta as any).idPedido = venta.idPedido;
                 (localVenta as any).syncedAt = venta.fechaLog ? new Date(venta.fechaLog) : nowMexico;
                 registrosActualizados++;
               }
@@ -128,6 +130,7 @@ export class VentasSyncTask extends SyncTask {
                 vendedor: venta.vendedor ?? null,
                 folioFactura: venta.folioFactura ?? false,
                 facturacionMovil: venta.facturacionMovil ?? false,
+                idPedido: venta.idPedido ?? null,
                 syncedAt: venta.fechaLog ? new Date(venta.fechaLog) : nowMexico,
                 syncedAr: syncedArValue,
               });

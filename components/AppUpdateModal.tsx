@@ -123,9 +123,15 @@ export default function AppUpdateModal({ state, onUseData, onPostpone, onInstall
             </View>
           ) : null}
 
-          {isReady || isPermission ? (
+          {isReady || isPermission || isInstalling ? (
             <TouchableOpacity style={styles.primaryButton} onPress={onInstall}>
-              <Text style={styles.primaryButtonText}>{isPermission ? "Abrir configuración" : "Instalar actualización"}</Text>
+              <Text style={styles.primaryButtonText}>
+                {isPermission
+                  ? "Abrir configuración"
+                  : isInstalling
+                    ? "Reintentar instalación"
+                    : "Instalar actualización"}
+              </Text>
             </TouchableOpacity>
           ) : null}
 

@@ -68,6 +68,10 @@ class VentaModificacionService {
         longitud,
       } = params;
 
+      if (FullSyncService.esVentaDePedido(noVenta, sucursal, idMovil)) {
+        throw new Error("Las ventas de pedido no se pueden modificar");
+      }
+
       realm.write(() => {
         const ventas = realm
           .objects("Venta")
@@ -84,28 +88,25 @@ class VentaModificacionService {
 
         let cantidadAnteriorGuardada = 0;
 
-        // PASO 1: Ajustar inventario según la diferencia de cantidad
+        // PASO 1: Ajustar inventario por la diferencia con el desglose de sp_MovilesVentasMovilErp,
+        // en ambos sentidos (igual que el 1201 de sp_ProcesarVentasModificacion).
+        // Si hay copia con y sin idMovil (antes de la sincronización), solo se usa la que tiene idMovil.
+        const hayConIdMovil = ventas.some((v: any) => !!v.idMovil);
         ventas.forEach((venta: any) => {
           const cantidadAnterior = venta.cantProducto || 0;
           cantidadAnteriorGuardada = cantidadAnterior;
+          if (hayConIdMovil && !venta.idMovil) return;
+
           const cantFinal = cantidadNueva ?? 0;
-          const diferencia = cantidadAnterior - cantFinal; // cuánto se devuelve
+          const diferencia = cantFinal - cantidadAnterior; // > 0 se vende más, < 0 se devuelve
 
-          if (diferencia > 0) {
-            const inventario = realm
-              .objects("Inventario")
-              .filtered(`claveProd == ${claveProd} AND sucursal == ${sucursal}`);
-
-            if (inventario.length > 0) {
-              const inv = inventario[0] as any;
-              const saldoAnterior = inv.saldo || 0;
-              inv.saldo = saldoAnterior + diferencia;
-              console.log(
-                `[VentaModificacion] ✅ Inventario ajustado - Producto: ${claveProd}, Devuelto: ${diferencia}, Saldo anterior: ${saldoAnterior}, Saldo nuevo: ${inv.saldo}`,
-              );
-            } else {
-              console.warn(`[VentaModificacion] ⚠️ No se encontró inventario para producto ${claveProd}`);
-            }
+          if (diferencia !== 0) {
+            FullSyncService.aplicarDesgloseVentaEnInventario(
+              sucursal,
+              claveProd,
+              diferencia,
+              `modificación venta ${noVenta} prod ${claveProd} ${cantidadAnterior}→${cantFinal}`,
+            );
           }
         });
 
@@ -156,6 +157,59 @@ class VentaModificacionService {
       console.error("[VentaModificacion] Error al modificar venta:", error);
       throw error;
     }
+  }
+
+  /**
+   * Modifica la cantidad de un renglón de una venta LOCAL que aún no se envió al servidor
+   * (noVenta == 0 y arrastreEnviado != true). No registra VentaModificacion: el arrastre
+   * enviará las cantidades ya corregidas.
+   */
+  async modificarRenglonLocal(params: {
+    sucursal: number;
+    idMovil: number;
+    claveProd: number;
+    cantidadNueva: number;
+  }): Promise<void> {
+    await FullSyncService.initialize();
+    const realm = this.getRealm();
+    const { sucursal, idMovil, claveProd, cantidadNueva } = params;
+
+    if (!Number.isInteger(cantidadNueva) || cantidadNueva < 0) {
+      throw new Error("Cantidad no válida");
+    }
+    if (FullSyncService.esVentaDePedido(0, sucursal, idMovil)) {
+      throw new Error("Las ventas de pedido no se pueden modificar");
+    }
+
+    realm.write(() => {
+      const ventas = realm
+        .objects("Venta")
+        .filtered(
+          `noVenta == 0 AND sucursal == ${sucursal} AND claveProd == ${claveProd} AND (idMovil == ${idMovil} OR id == ${idMovil})`,
+        );
+
+      if (ventas.length === 0) {
+        throw new Error("No se encontró el renglón de la venta local");
+      }
+      if (ventas.some((v: any) => v.arrastreEnviado === true)) {
+        throw new Error("Venta mandada al servidor, sincroniza para modificar");
+      }
+
+      ventas.forEach((venta: any) => {
+        const cantidadAnterior = venta.cantProducto || 0;
+        const diferencia = cantidadNueva - cantidadAnterior; // > 0 se vende más, < 0 se devuelve
+        if (diferencia !== 0) {
+          FullSyncService.aplicarDesgloseVentaEnInventario(
+            sucursal,
+            claveProd,
+            diferencia,
+            `modificación venta local ${idMovil} prod ${claveProd} ${cantidadAnterior}→${cantidadNueva}`,
+          );
+        }
+        venta.cantProducto = cantidadNueva;
+        venta.importe = cantidadNueva * (venta.precio || 0);
+      });
+    });
   }
 
   getModificacionesPendientes(): any[] {

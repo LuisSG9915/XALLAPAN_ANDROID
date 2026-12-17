@@ -4,7 +4,7 @@ cd android
 C:\Users\Administrador\.xallapan\android-build\outputs\apk\release\
 ************************************************
 PARA INSTALACIÓN
-.\release-apk.ps1 -Notes "qué cambió"
+.\release-apk.ps1 -Notes "cambio pedido"
 
 ABRIMOS EL EMULADOR
 
